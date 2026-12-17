@@ -140,8 +140,7 @@ pub type PropertyName = TaggedType<SimpleIdentifier, PropertyNameTag>;
 #[capability(inner_access)]
 pub enum PropertyNameTag {}
 
-/// Name of the Parameter of `Function` or `Action`. In Redfish we
-/// don't have functions so here it is only parameter of Actions.
+/// Name of a function or action parameter.
 pub type ParameterName = TaggedType<SimpleIdentifier, ParameterNameTag>;
 #[doc(hidden)]
 #[derive(tagged_types::Tag)]
@@ -178,18 +177,54 @@ pub struct TypeDefinition {
     pub annotations: Vec<Annotation>,
 }
 
-/// 13.2 Element edm:EntitySet
+/// 13.1 Element edm:EntityContainer
 #[derive(Debug, Deserialize)]
 pub struct EntityContainer {
     /// 13.2.1 Attribute Name
     #[serde(rename = "@Name")]
     pub name: LocalTypeName,
-    /// 13.3 Element edm:Singleton
-    ///
-    /// This is the only used element of edm:EntityContainer in
-    /// Redfish.
+    #[serde(rename = "EntitySet", default)]
+    pub entity_sets: Vec<EntitySet>,
+    #[serde(rename = "FunctionImport", default)]
+    pub function_imports: Vec<OperationImport>,
+    #[serde(rename = "ActionImport", default)]
+    pub action_imports: Vec<OperationImport>,
+    #[serde(rename = "Annotation", default)]
+    pub annotations: Vec<Annotation>,
     #[serde(rename = "Singleton", default)]
     pub singletons: Vec<Singleton>,
+}
+
+/// 13.2 Element edm:EntitySet
+#[derive(Debug, Deserialize)]
+pub struct EntitySet {
+    #[serde(rename = "@Name")]
+    pub name: SimpleIdentifier,
+    #[serde(rename = "@EntityType")]
+    pub entity_type: QualifiedTypeName,
+    #[serde(rename = "Annotation", default)]
+    pub annotations: Vec<Annotation>,
+    #[serde(rename = "NavigationPropertyBinding", default)]
+    pub bindings: Vec<NavigationPropertyBinding>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NavigationPropertyBinding {
+    #[serde(rename = "@Path")]
+    pub path: String,
+    #[serde(rename = "@Target")]
+    pub target: String,
+}
+
+/// Unbound operation exposed under a service-relative name.
+#[derive(Debug, Deserialize)]
+pub struct OperationImport {
+    #[serde(rename = "@Action", alias = "@Function")]
+    pub operation: QualifiedTypeName,
+    #[serde(rename = "@Name")]
+    pub name: SimpleIdentifier,
+    #[serde(rename = "@EntitySet")]
+    pub entity_set: Option<String>,
 }
 
 /// 13.3 Element edm:Singleton

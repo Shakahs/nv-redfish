@@ -16,7 +16,7 @@ path = "src/lib.rs"
 
 [dependencies]
 serde = { workspace = true, features = [ "derive" ]}
-quick-xml = { workspace = true, features = ["serialize"] }
+quick-xml = { workspace = true, features = ["serialize", "overlapped-lists"] }
 tagged-types = { workspace = true }
 quote = { workspace = true }
 proc-macro2 = { workspace = true }
@@ -25,5 +25,8 @@ syn = { workspace = true, features = ["extra-traits"] }
 clap = { workspace = true, features = [ "derive" ] }
 toml = { workspace = true, features = [ "parse", "serde" ] }
 
-[dev-dependencies]
 serde_json = { workspace = true, features = [ "std" ] }
+
+[[bin]]
+name = "odata-rust"
+path = "src/bin/odata-rust.rs"

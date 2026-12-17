@@ -35,6 +35,8 @@ pub enum Error<'a> {
     Unimplemented,
     /// Action must be bound.
     NotBoundAction,
+    /// No unambiguous unbound operation matches a service import.
+    InvalidImport(QualifiedName<'a>),
     /// Missing binding parameter for an action.
     NoBindingParameterForAction,
     /// Entity type was not found.
@@ -113,6 +115,7 @@ impl Display for Error<'_> {
             Self::NotBoundAction => {
                 write!(f, "unbound action is not supported")
             }
+            Self::InvalidImport(name) => write!(f, "cannot resolve unbound operation import {name}"),
             Self::NoBindingParameterForAction => {
                 write!(f, "missing required binding parameter for action")
             }

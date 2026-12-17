@@ -64,7 +64,7 @@ pub struct AnnotationCollection {
 
 #[derive(Debug, Deserialize)]
 pub struct AnnotationRecord {
-    #[serde(rename = "PropertyValue")]
+    #[serde(rename = "PropertyValue", default)]
     pub property_value: Vec<PropertyValue>,
     #[serde(rename = "Annotation", default)]
     pub annotations: Vec<Annotation>,
@@ -81,6 +81,12 @@ impl AnnotationRecord {
 
 #[derive(Debug, Deserialize)]
 pub struct PropertyValue {
+    #[serde(rename = "Collection")]
+    pub collection: Option<AnnotationCollection>,
+    #[serde(rename = "Record")]
+    pub record: Option<AnnotationRecord>,
+    #[serde(rename = "@NavigationPropertyPath")]
+    pub navigation_path: Option<String>,
     #[serde(rename = "@Property")]
     pub property: String,
     #[serde(rename = "@Bool")]

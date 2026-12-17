@@ -55,6 +55,17 @@ pub enum DeSchemaItem {
     Term(Term),
     Annotation(Annotation),
     Action(DeAction),
+    Function(DeAction),
+    Annotations(Annotations),
+}
+
+/// Annotations applied outside their declaration.
+#[derive(Debug, Deserialize)]
+pub struct Annotations {
+    #[serde(rename = "@Target")]
+    pub target: String,
+    #[serde(rename = "Annotation", default)]
+    pub annotations: Vec<Annotation>,
 }
 
 #[derive(Debug)]
@@ -73,6 +84,8 @@ pub struct Schema {
     pub terms: HashMap<SimpleIdentifier, Term>,
     pub entity_container: Option<EntityContainer>,
     pub actions: Vec<Action>,
+    pub functions: Vec<Action>,
+    pub external_annotations: Vec<Annotations>,
     pub annotations: Vec<Annotation>,
 }
 
@@ -81,6 +94,8 @@ impl DeSchema {
     ///
     /// Returns error if any of items failed to validate.
     pub fn validate(self) -> Result<Schema, ValidateError> {
+        let mut functions = Vec::new();
+        let mut external_annotations = Vec::new();
         let (types, entity_types, annotations, terms, actions, mut entity_containers) =
             self.items.into_iter().fold(
                 (
@@ -119,6 +134,8 @@ impl DeSchema {
                         }
                         DeSchemaItem::Annotation(v) => anns.push(v),
                         DeSchemaItem::Action(v) => acts.push(v.validate()),
+                        DeSchemaItem::Function(v) => functions.push(v.validate()),
+                        DeSchemaItem::Annotations(v) => external_annotations.push(v),
                     }
                     (ts, ets, anns, terms, acts, ecs)
                 },
@@ -159,6 +176,8 @@ impl DeSchema {
             terms,
             entity_container,
             actions,
+            functions: functions.into_iter().collect::<Result<_, _>>()?,
+            external_annotations,
             annotations,
         })
     }
