@@ -18,12 +18,27 @@ use std::io::{Error, Result};
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Libraries {
+    pub code_labels: String,
+    pub enum_value: String,
+    #[serde(default)]
+    pub filters: BTreeMap<String, String>,
     pub roots: BTreeMap<String, String>,
     pub types: BTreeMap<String, String>,
     pub permission_type: String,
     pub optional_collection: String,
     pub sparse: String,
     pub local_date_time: String,
+}
+
+#[derive(Deserialize)]
+struct CodeLabels {
+    labels: Vec<CodeLabel>,
+}
+
+#[derive(Deserialize)]
+struct CodeLabel {
+    code: String,
+    label: String,
 }
 
 struct Module<'a> {
@@ -70,7 +85,93 @@ fn string<'a>(record: &'a AnnotationRecord, name: &str) -> Result<&'a str> {
         .ok_or_else(|| Error::other(format!("missing {name} in annotation record")))
 }
 
+#[derive(Default, PartialEq, Eq)]
+struct DomainRules {
+    pattern: Option<String>,
+    limit: Option<usize>,
+    minimum: Option<i64>,
+    maximum: Option<i64>,
+}
+
+fn domain_rules(service: &ODataService<'_>) -> Result<BTreeMap<String, DomainRules>> {
+    let mut rules = BTreeMap::new();
+    let mut observe = |ty: &TypeName, field: &str, annotations: &[Annotation], length: Option<&str>| -> Result<()> {
+        if matches!(ty, OneOrCollection::Collection(_)) ||
+            !matches!(service.types.get(&QualifiedName::from(ty.inner())), Some(ServiceType::Value(Type::TypeDefinition(_)))) {
+            return Ok(());
+        }
+        let name = ty.inner().to_string();
+        let mut usage = DomainRules {
+            pattern: annotation(annotations, "Validation.Pattern").and_then(|a| a.string.clone()),
+            limit: length.filter(|l| *l != "max").map(str::parse).transpose().map_err(Error::other)?,
+            ..DomainRules::default()
+        };
+        if let Some(condition) = annotation(annotations, "Validation.Constraint")
+            .and_then(|a| a.record.as_ref()).and_then(|r| r.property_value("Condition")) {
+            let nullable = condition.or.as_ref();
+            if nullable.is_some_and(|o| !o.eq.as_ref().is_some_and(|eq| eq.path == field && eq.null.is_some())) {
+                return Err(Error::other(format!("unsupported alternative for {name}.{field}")));
+            }
+            let range = nullable.and_then(|o| o.and.as_ref()).or(condition.and.as_ref());
+            let minimum = condition.ge.as_ref().or_else(|| nullable.and_then(|o| o.ge.as_ref()))
+                .or_else(|| range.and_then(|r| r.ge.as_ref()));
+            let maximum = range.and_then(|r| r.le.as_ref());
+            if minimum.is_none() || [minimum, maximum].into_iter().flatten().any(|bound| bound.path != field) {
+                return Err(Error::other(format!("unsupported constraint for {name}.{field}")));
+            }
+            usage.minimum = minimum.map(|b| b.int);
+            usage.maximum = maximum.map(|b| b.int);
+        }
+        let previous = rules.entry(name.clone()).or_insert_with(|| DomainRules {
+            pattern: usage.pattern.clone(), limit: usage.limit, minimum: usage.minimum, maximum: usage.maximum,
+        });
+        if previous.pattern != usage.pattern || previous.minimum != usage.minimum || previous.maximum != usage.maximum {
+            return Err(Error::other(format!("inconsistent constraints on {name} at {field}")));
+        }
+        if previous.limit != usage.limit { previous.limit = None; }
+        Ok(())
+    };
+    for declaration in service.types.values() {
+        let properties = match declaration {
+            ServiceType::Entity(e) => &e.properties,
+            ServiceType::Value(Type::ComplexType(c)) => &c.properties,
+            _ => continue,
+        };
+        for property in properties {
+            if let PropertyAttrs::StructuralProperty(p) = &property.attrs {
+                observe(&p.ptype, p.name.inner().inner(), &p.annotations, p.max_length.as_deref())?;
+            }
+        }
+    }
+    for resource in &service.resources {
+        if let Resource::Function(_, op) | Resource::Action(_, op) = resource {
+            for p in &op.parameters {
+                observe(&p.ptype, p.name.inner().inner(), &p.annotations, None)?;
+            }
+        }
+    }
+    for (_, function) in &service.bound_functions {
+        for p in &function.parameters {
+            observe(&p.ptype, p.name.inner().inner(), &p.annotations, None)?;
+        }
+    }
+    Ok(rules)
+}
+
 impl Module<'_> {
+    fn code_labels(&self, annotations: &[Annotation]) -> Result<BTreeMap<String, String>> {
+        let mut labels = BTreeMap::new();
+        if let Some(term) = annotation(annotations, &self.libraries.code_labels) {
+            let source = term.string.as_deref().ok_or_else(|| Error::other("Missing code labels"))?;
+            for entry in serde_json::from_str::<CodeLabels>(source)?.labels {
+                if labels.insert(entry.code.clone(), entry.label).is_some() {
+                    return Err(Error::other(format!("Duplicate code label {}", entry.code)));
+                }
+            }
+        }
+        Ok(labels)
+    }
+
     fn type_path(&self, qualified: &str) -> Result<TokenStream> {
         if qualified.starts_with("Edm.") {
             return primitive(qualified);
@@ -122,8 +223,8 @@ impl Module<'_> {
         Ok(quote!(#[serde(rename = #wire_name)] #omit #binary pub #name: #field,))
     }
 
-    fn record(&self, name: &Ident, properties: &[Property]) -> Result<TokenStream> {
-        let fields = properties.iter().map(|property| {
+    fn record(&self, service: &ODataService<'_>, name: &Ident, properties: &[(QualifiedName<'_>, &Property)]) -> Result<TokenStream> {
+        let fields = properties.iter().map(|(_, property)| {
             let field = StructFieldName::new_property(&property.name);
             match &property.attrs {
                 PropertyAttrs::StructuralProperty(p) =>
@@ -132,15 +233,95 @@ impl Module<'_> {
                     self.field(field, &p.ptype, p.nullable, true, &p.annotations),
             }
         }).collect::<Result<Vec<_>>>()?;
-        Ok(quote!(pub struct #name { #(#fields)* }))
+        let projection = format_ident!("{}Projection", name);
+        let mut projected_fields = TokenStream::new();
+        let mut visitors = TokenStream::new();
+        let selectors = properties.iter().map(|(declaring, property)| {
+            let wire = property.name.inner().inner();
+            let constant = format_ident!("{}", to_snake(wire).to_ascii_uppercase());
+            let (ty, marker, inline) = match &property.attrs {
+                PropertyAttrs::StructuralProperty(p) => (&p.ptype, quote!(Property), &p.annotations),
+                PropertyAttrs::NavigationProperty(p) => (&p.ptype, quote!(Navigation), &p.annotations),
+            };
+            let target = format!("{declaring}/{wire}");
+            let tagged = |term: &str| {
+                inline.iter().chain(service.annotations.get(target.as_str()).into_iter().flatten().copied())
+                    .any(|tag| tag.term.to_string() == term && tag.bool_value.unwrap_or(true))
+            };
+            let groupable = tagged("Aggregation.Groupable");
+            let aggregatable = tagged("Aggregation.Aggregatable");
+            let literal = Self::literal(service, ty);
+            let value = self.type_path(&ty.inner().to_string())?;
+            let record_type = match service.types.get(&QualifiedName::from(ty.inner())) {
+                Some(ServiceType::Entity(_)) => true,
+                Some(ServiceType::Value(Type::ComplexType(complex))) => !complex.is_abstract.into_inner(),
+                _ => false,
+            };
+            let projected = if record_type {
+                quote!(<#value as ::odata_protocol::Projectable>::Projection)
+            } else { value.clone() };
+            let (value, projected) = match ty {
+                OneOrCollection::Collection(_) if flag(inline, &self.libraries.sparse) =>
+                    (quote!(Vec<Option<#value>>), quote!(Vec<Option<#projected>>)),
+                OneOrCollection::Collection(_) => (quote!(Vec<#value>), quote!(Vec<#projected>)),
+                OneOrCollection::One(_) if record_type => (value, quote!(Box<#projected>)),
+                OneOrCollection::One(_) => (value, projected),
+            };
+            let field = StructFieldName::new_property(&property.name);
+            let required = match &property.attrs {
+                PropertyAttrs::StructuralProperty(p) => p.nullable.is_some_and(|v| !v.into_inner()),
+                PropertyAttrs::NavigationProperty(p) => p.nullable.is_some_and(|v| !v.into_inner()),
+            }.then(|| quote!(#[serde(deserialize_with = "::odata_protocol::read_required_field")]));
+            projected_fields.extend(quote! {
+                #required
+                #[serde(default, rename = #wire)]
+                pub #field: ::odata_protocol::Projected<#projected>,
+            });
+            if !record_type && matches!(ty, OneOrCollection::One(_)) {
+                let visit = format_ident!("visit_{}", to_snake(wire));
+                visitors.extend(quote! {
+                    pub fn #visit<V: ::odata_protocol::DomainValueVisitor<#value>>(
+                        &self, visitor: &V,
+                    ) -> ::odata_protocol::Projected<V::Cell> {
+                        self.#field.visit(visitor)
+                    }
+                });
+            }
+            Ok(quote! {
+                pub const #constant: ::odata_protocol::#marker<Self, #value, #groupable, #aggregatable> =
+                    ::odata_protocol::#marker::new(#wire, #literal);
+            })
+        }).collect::<Result<Vec<_>>>()?;
+        Ok(quote! {
+            pub struct #name { #(#fields)* }
+            impl #name { #(#selectors)* }
+            impl ::odata_protocol::Projectable for #name { type Projection = #projection; }
+            #[derive(Clone, Debug, PartialEq, ::serde::Deserialize)]
+            pub struct #projection {
+                #projected_fields
+                #[serde(flatten)]
+                pub aggregate_values: ::odata_protocol::AggregateValues,
+            }
+            impl #projection { #visitors }
+        })
     }
 
     fn model(
-        &self, service: &ODataService<'_>, qualified: QualifiedName<'_>, ty: &ServiceType<'_>,
+        &self, service: &ODataService<'_>, qualified: QualifiedName<'_>, ty: &ServiceType<'_>, rules: Option<&DomainRules>,
     ) -> Result<TokenStream> {
         let name = rust_name(qualified.name.as_ref());
         let definition = match ty {
-            ServiceType::Entity(entity) => self.record(&name, &entity.properties)?,
+            ServiceType::Entity(entity) => {
+                let mut properties: Vec<_> = entity.properties.iter().map(|p| (qualified, p)).collect();
+                let mut parent = entity.base_type.as_ref();
+                while let Some(base) = parent {
+                    let Some(ServiceType::Entity(inherited)) = service.types.get(&QualifiedName::from(base))
+                        else { return Err(Error::other(format!("unknown base entity {base}"))); };
+                    properties.extend(inherited.properties.iter().map(|p| (QualifiedName::from(base), p)));
+                    parent = inherited.base_type.as_ref();
+                }
+                self.record(service, &name, &properties)?
+            }
             ServiceType::Value(Type::TypeDefinition(scalar)) => {
                 let underlying = scalar.underlying_type.to_string();
                 let value = if flag(&scalar.annotations, &self.libraries.local_date_time) {
@@ -148,17 +329,94 @@ impl Module<'_> {
                 } else {
                     primitive(&underlying)?
                 };
+                if !flag(&scalar.annotations, &self.libraries.local_date_time)
+                    && matches!(underlying.as_str(), "Edm.String" | "Edm.Boolean" | "Edm.Int16" | "Edm.Int32" | "Edm.Int64" | "Edm.Double") {
+                    let mut checks = TokenStream::new();
+                    if let Some(rules) = rules {
+                        if let Some(pattern) = &rules.pattern { checks.extend(quote!(regex = #pattern,)); }
+                        if let Some(limit) = rules.limit {
+                            let n = proc_macro2::Literal::usize_unsuffixed(limit);
+                            checks.extend(quote!(len_char_max = #n,));
+                        }
+                        if let Some(minimum) = rules.minimum {
+                            let n = proc_macro2::Literal::i64_unsuffixed(minimum);
+                            checks.extend(quote!(greater_or_equal = #n,));
+                        }
+                        if let Some(maximum) = rules.maximum {
+                            let n = proc_macro2::Literal::i64_unsuffixed(maximum);
+                            checks.extend(quote!(less_or_equal = #n,));
+                        }
+                    }
+                    let (validate, construct) = if checks.is_empty() {
+                        (quote!(), quote!(From))
+                    } else { (quote!(validate(#checks),), quote!(TryFrom)) };
+                    let traits = match underlying.as_str() {
+                        "Edm.String" => quote!(Borrow, Deref, FromStr, Eq, Ord, Hash,),
+                        "Edm.Double" => quote!(Copy,),
+                        "Edm.Boolean" => quote!(Copy, Eq, Ord, Hash,),
+                        _ => quote!(Copy, Eq, Ord, Hash, FromStr,),
+                    };
+                    let labels = self.code_labels(&scalar.annotations)?;
+                    let mut presentation = TokenStream::new();
+                    if !labels.is_empty() {
+                        let cases = labels.iter().map(|(code, label)| {
+                            let number = code.parse::<i64>().map_err(Error::other)?;
+                            let number = proc_macro2::Literal::i64_unsuffixed(number);
+                            Ok(quote!(#number => Some(#label),))
+                        }).collect::<Result<Vec<_>>>()?;
+                        presentation.extend(quote! {
+                            impl #name {
+                                pub fn label(&self) -> Option<&'static str> {
+                                    match *self.as_ref() { #(#cases)* _ => None }
+                                }
+                            }
+                        });
+                    }
+                    return Ok(quote! {
+                        #[::nutype::nutype(#validate derive(#traits #construct, Into, Clone, Debug, Display,
+                            PartialEq, PartialOrd, AsRef, Serialize, Deserialize))]
+                        pub struct #name(#value);
+                        #presentation
+                    });
+                }
                 let decimal = (underlying == "Edm.Decimal")
                     .then(|| quote!(#[serde(with = "bigdecimal::serde::json_num")]));
                 quote!(#[serde(transparent)] pub struct #name(#decimal pub #value);)
             }
             ServiceType::Value(Type::EnumType(codes)) => {
-                let members = codes.members.iter().map(|member| {
+                let labels = self.code_labels(&codes.annotations)?;
+                let mut members = TokenStream::new();
+                let mut keys = TokenStream::new();
+                let mut parsing = TokenStream::new();
+                let mut descriptions = TokenStream::new();
+                let mut seen = std::collections::BTreeSet::new();
+                for member in &codes.members {
                     let original = member.name.to_string();
                     let variant = escaped(&to_camel(&original));
-                    quote!(#[serde(rename = #original)] #variant,)
+                    let code = annotation(&member.annotations, &self.libraries.enum_value)
+                        .and_then(|entry| entry.string.as_ref()).unwrap_or(&original);
+                    if !seen.insert(code.clone()) {
+                        return Err(Error::other(format!("Duplicate code {code} on {name}")));
+                    }
+                    members.extend(quote!(#[serde(rename = #original)] #variant,));
+                    keys.extend(quote!(Self::#variant => #code,));
+                    parsing.extend(quote!(#code => Some(Self::#variant),));
+                    if !labels.is_empty() {
+                        let label = labels.get(code).ok_or_else(|| Error::other(format!("Missing label for {name}.{code}")))?;
+                        descriptions.extend(quote!(Self::#variant => #label,));
+                    }
+                }
+                let label = (!labels.is_empty()).then(|| quote! {
+                    pub const fn label(&self) -> &'static str { match self { #descriptions } }
                 });
-                quote!(#[derive(Copy, Eq, Hash)] pub enum #name { #(#members)* })
+                quote! {
+                    #[derive(Copy, Eq, Hash)] pub enum #name { #members }
+                    impl #name {
+                        pub const fn code(&self) -> &'static str { match self { #keys } }
+                        pub fn from_code(code: &str) -> Option<Self> { match code { #parsing _ => None } }
+                        #label
+                    }
+                }
             }
             ServiceType::Value(Type::ComplexType(record)) if record.is_abstract.into_inner() => {
                 let cases = service.types.iter().filter_map(|(child, declaration)| {
@@ -171,7 +429,7 @@ impl Module<'_> {
                 });
                 quote!(#[serde(tag = "@odata.type")] pub enum #name { #(#cases)* })
             }
-            ServiceType::Value(Type::ComplexType(record)) => self.record(&name, &record.properties)?,
+            ServiceType::Value(Type::ComplexType(record)) => self.record(service, &name, &record.properties.iter().map(|p| (qualified, p)).collect::<Vec<_>>())?,
         };
         Ok(quote!(#[derive(Clone, Debug, PartialEq, ::serde::Serialize, ::serde::Deserialize)] #definition))
     }
@@ -200,6 +458,7 @@ impl Module<'_> {
     fn failures(&self, name: &Ident, restriction: &AnnotationRecord) -> Result<TokenStream> {
         let error = format_ident!("{}Error", name);
         let mut cases = TokenStream::new();
+        let mut decode = TokenStream::new();
         for response in records(restriction, "ErrorResponses") {
             let status = string(response, "StatusCode")?;
             let links = annotation(&response.annotations, "Core.Links")
@@ -212,13 +471,79 @@ impl Module<'_> {
                     let local = qualified.rsplit('.').next().unwrap_or(qualified);
                     let case = format_ident!("Http{}{}", status, rust_name(local));
                     cases.extend(quote!(#case(#ty),));
+                    let number = status.parse::<u16>().map_err(Error::other)?;
+                    decode.extend(quote! {
+                        (#number, #qualified | #local) =>
+                            ::serde_json::from_value(error.clone()).ok().map(Self::#case),
+                    });
                 }
             }
         }
-        Ok(quote!(#[derive(Debug)] pub enum #error { #cases }))
+        Ok(quote! {
+            #[derive(Debug)] pub enum #error { #cases }
+            impl #error {
+                fn decode(status: u16, code: &str, error: &::serde_json::Value) -> Option<Self> {
+                    match (status, code) { #decode _ => None }
+                }
+            }
+        })
     }
 
-    fn resource(&self, resource: &Resource<'_>) -> Result<TokenStream> {
+    fn literal(service: &ODataService<'_>, ty: &TypeName) -> TokenStream {
+        let qualified = ty.inner().to_string();
+        let kind = if matches!(ty, OneOrCollection::Collection(_)) {
+            quote!(Json)
+        } else {
+            match service.types.get(&QualifiedName::from(ty.inner())) {
+                Some(ServiceType::Value(Type::ComplexType(_)) | ServiceType::Entity(_)) => quote!(Json),
+                Some(ServiceType::Value(Type::EnumType(_))) => quote!(Enum(#qualified)),
+                declaration => {
+                    let primitive = match declaration {
+                        Some(ServiceType::Value(Type::TypeDefinition(scalar))) => scalar.underlying_type.to_string(),
+                        _ => qualified,
+                    };
+                    match primitive.as_str() {
+                        "Edm.String" => quote!(String),
+                        "Edm.Binary" => quote!(Binary),
+                        _ => quote!(Scalar),
+                    }
+                }
+            }
+        };
+        quote!(::odata_protocol::Literal::#kind)
+    }
+
+    fn filter_function(&self, service: &ODataService<'_>, qualified: QualifiedName<'_>,
+        function: &crate::edmx::Action) -> Result<TokenStream> {
+        let wire = qualified.to_string();
+        let name = rust_name(qualified.name.as_ref());
+        let (binding, arguments) = function.parameters.split_first()
+            .ok_or_else(|| Error::other(format!("Missing binding parameter for {wire}")))?;
+        let row = self.type_path(&binding.ptype.inner().to_string())?;
+        let mut fields = TokenStream::new();
+        let mut parameters = TokenStream::new();
+        for parameter in arguments {
+            let field = StructFieldName::new_parameter(&parameter.name);
+            let key = field.rename();
+            let literal = Self::literal(service, &parameter.ptype);
+            parameters.extend(quote!((#key, #literal),));
+            fields.extend(self.field(field, &parameter.ptype, parameter.nullable, false, &parameter.annotations)?);
+        }
+        let permissions = annotation(&function.annotations, "Capabilities.OperationRestrictions")
+            .and_then(|term| term.record.as_ref())
+            .map(|restriction| self.permissions(restriction, &format_ident!("PERMISSIONS"))).transpose()?;
+        Ok(quote! {
+            #[derive(::serde::Serialize, ::serde::Deserialize)]
+            pub struct #name { #fields }
+            impl #name { #permissions }
+            impl ::odata_protocol::FilterFunction<#row> for #name {
+                const NAME: &'static str = #wire;
+                const ARGUMENTS: &'static [(&'static str, ::odata_protocol::Literal)] = &[#parameters];
+            }
+        })
+    }
+
+    fn resource(&self, service: &ODataService<'_>, resource: &Resource<'_>) -> Result<TokenStream> {
         let wire = resource.name().as_ref();
         let name = rust_name(wire);
         let output = format_ident!("{}Output", name);
@@ -240,6 +565,45 @@ impl Module<'_> {
                 (&operation.annotations, "Capabilities.OperationRestrictions", result)
             }
         };
+        let item = match resource {
+            Resource::Collection(set) => Some(&set.entity_type),
+            Resource::Function(_, op) => op.return_type.as_ref().and_then(|ret| match &ret.rtype {
+                OneOrCollection::Collection(item) => match service.types.get(&QualifiedName::from(item)) {
+                    Some(ServiceType::Entity(_)) => Some(item),
+                    Some(ServiceType::Value(Type::ComplexType(t))) if !t.is_abstract.into_inner() => Some(item),
+                    _ => None,
+                },
+                OneOrCollection::One(_) => None,
+            }),
+            Resource::Action(..) => None,
+        };
+        let collection = if let Some(item) = item {
+            let row = self.type_path(&item.to_string())?;
+            quote!(impl ::odata_protocol::CollectionOperation for #name { type Row = #row; })
+        } else { TokenStream::new() };
+        let kind = match resource {
+            Resource::Collection(_) => quote!(EntitySet),
+            Resource::Action(..) => quote!(Action),
+            Resource::Function(_, operation) => {
+                let params = operation.parameters.iter().map(|p| {
+                    let key = StructFieldName::new_parameter(&p.name).rename();
+                    let literal = Self::literal(service, &p.ptype);
+                    quote!((#key, #literal))
+                });
+                quote!(Function(&[#(#params),*]))
+            }
+        };
+        let shape = match resource {
+            Resource::Collection(_) => quote!(Value),
+            Resource::Action(_, op) | Resource::Function(_, op) => match &op.return_type {
+                None => quote!(Empty),
+                Some(ret) if matches!(&ret.rtype, OneOrCollection::One(_)) &&
+                    matches!(service.types.get(&QualifiedName::from(ret.rtype.inner())),
+                        Some(ServiceType::Entity(_) | ServiceType::Value(Type::ComplexType(_)))) => quote!(Record),
+                Some(_) => quote!(Value),
+            }
+        };
+        let error = format_ident!("{}Error", name);
         let method = if matches!(resource, Resource::Action(..)) { "POST" } else { "GET" };
         let restriction = annotation(annotations, term).and_then(|a| a.record.as_ref())
             .ok_or_else(|| Error::other(format!("{wire} has no {term}")))?;
@@ -259,6 +623,17 @@ impl Module<'_> {
                 #by_key
             }
             #failures
+            #collection
+            impl ::odata_protocol::Operation for #name {
+                type Output = #output;
+                type Error = #error;
+                const NAME: &'static str = #wire;
+                const RESOURCE: ::odata_protocol::Resource = ::odata_protocol::Resource::#kind;
+                const RESPONSE: ::odata_protocol::ResponseShape = ::odata_protocol::ResponseShape::#shape;
+                fn decode_error(status: u16, code: &str, error: &::serde_json::Value) -> Option<Self::Error> {
+                    #error::decode(status, code, error)
+                }
+            }
         })
     }
 }
@@ -270,13 +645,14 @@ impl Module<'_> {
 pub fn generate_libraries(
     service: &ODataService<'_>, libraries: &Libraries,
 ) -> Result<BTreeMap<String, TokenStream>> {
+    let rules = domain_rules(service)?;
     let mut sources = BTreeMap::<String, TokenStream>::new();
     let mut namespaces = BTreeMap::<(&String, String), TokenStream>::new();
     for (qualified, ty) in &service.types {
         if let Some(library) = libraries.types.get(&qualified.to_string()) {
             let module = Module { library, libraries };
             namespaces.entry((library, qualified.namespace.to_string())).or_default()
-                .extend(module.model(service, *qualified, ty)?);
+                .extend(module.model(service, *qualified, ty, rules.get(&qualified.to_string()))?);
         }
     }
     for ((library, namespace), items) in namespaces {
@@ -287,7 +663,18 @@ pub fn generate_libraries(
         let library = libraries.roots.get(resource.name().as_ref())
             .ok_or_else(|| Error::other(format!("unassigned resource {}", resource.name())))?;
         let module = Module { library, libraries };
-        sources.entry(library.clone()).or_default().extend(module.resource(resource)?);
+        sources.entry(library.clone()).or_default().extend(module.resource(service, resource)?);
+    }
+    for (qualified, function) in &service.bound_functions {
+        if let Some(library) = libraries.filters.get(&qualified.to_string()) {
+            if !matches!(function.return_type.as_ref().map(|ret| &ret.rtype),
+                Some(OneOrCollection::One(ty)) if ty.to_string() == "Edm.Boolean")
+                || !matches!(function.parameters.first().map(|p| &p.ptype), Some(OneOrCollection::One(_))) {
+                return Err(Error::other(format!("Expected a Boolean row predicate for {qualified}")));
+            }
+            let module = Module { library, libraries };
+            sources.entry(library.clone()).or_default().extend(module.filter_function(service, *qualified, function)?);
+        }
     }
     Ok(sources)
 }

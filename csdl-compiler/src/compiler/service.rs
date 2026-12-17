@@ -3,7 +3,7 @@
 //! Their type graph is independent of the Redfish resource hierarchy.
 
 use super::{schema_index::SchemaIndex, Error, QualifiedName, SchemaBundle};
-use crate::edmx::{Action, EntitySet, EntityType, OperationImport, Schema, SimpleIdentifier, Type};
+use crate::edmx::{Action, Annotation, EntitySet, EntityType, OperationImport, Schema, SimpleIdentifier, Type};
 use std::collections::BTreeMap;
 
 pub enum ServiceType<'a> {
@@ -30,6 +30,8 @@ impl Resource<'_> {
 pub struct ODataService<'a> {
     pub types: BTreeMap<QualifiedName<'a>, ServiceType<'a>>,
     pub resources: Vec<Resource<'a>>,
+    pub bound_functions: Vec<(QualifiedName<'a>, &'a Action)>,
+    pub annotations: BTreeMap<&'a str, Vec<&'a Annotation>>,
 }
 
 fn resolve_import<'a>(
@@ -55,7 +57,17 @@ impl SchemaBundle {
         let index = SchemaIndex::build(self.all_docs())?;
         let mut types = BTreeMap::new();
         let mut resources = Vec::new();
+        let mut bound_functions = Vec::new();
+        let mut annotations = BTreeMap::new();
         for schema in self.all_docs().flat_map(|doc| &doc.data_services.schemas) {
+            for function in &schema.functions {
+                if function.is_bound.into_inner() {
+                    bound_functions.push((QualifiedName::new(&schema.namespace, function.name.inner()), function));
+                }
+            }
+            for group in &schema.external_annotations {
+                annotations.entry(group.target.as_str()).or_insert_with(Vec::new).extend(&group.annotations);
+            }
             for (name, entity) in &schema.entity_types {
                 types.insert(QualifiedName::new(&schema.namespace, name), ServiceType::Entity(entity));
             }
@@ -78,6 +90,6 @@ impl SchemaBundle {
                 resources.push(Resource::Function(import, resolve_import(&index, import, |s| &s.functions)?));
             }
         }
-        Ok(ODataService { types, resources })
+        Ok(ODataService { types, resources, bound_functions, annotations })
     }
 }
