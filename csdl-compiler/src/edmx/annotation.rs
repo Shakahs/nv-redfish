@@ -60,10 +60,22 @@ pub struct AnnotationCollection {
     pub strings: Vec<String>,
     #[serde(rename = "Record", default)]
     pub record: Vec<AnnotationRecord>,
+    #[serde(rename = "EnumMember", default)]
+    enum_member: Vec<EnumMemberExpression>,
+}
+
+impl AnnotationCollection {
+    /// Members of the collection's `EnumMember` items.
+    pub fn enum_members(&self) -> impl Iterator<Item = &AnnotationEnumMember> + '_ {
+        self.enum_member.iter().flat_map(|expression| &expression.0)
+    }
 }
 
 #[derive(Debug, Deserialize)]
 pub struct AnnotationRecord {
+    /// 14.4.11 Attribute Type
+    #[serde(rename = "@Type")]
+    pub record_type: Option<String>,
     #[serde(rename = "PropertyValue", default)]
     pub property_value: Vec<PropertyValue>,
     #[serde(rename = "Annotation", default)]
@@ -220,6 +232,26 @@ impl<'de> Deserialize<'de> for EnumMemberExpression {
 mod tests {
     use super::Annotation;
     use quick_xml::de::from_str;
+
+    #[test]
+    fn collections_hold_enum_members_and_typed_records() {
+        let annotation: Annotation = from_str(
+            r#"<Annotation Term="Example.Term"><Collection>
+                 <EnumMember>Example.Codes/One</EnumMember>
+                 <EnumMember>Example.Codes/Two</EnumMember>
+                 <Record Type="Example.Rule"/>
+               </Collection></Annotation>"#,
+        )
+        .expect("valid annotation");
+        let collection = annotation.collection.expect("collection expression");
+        let members = collection
+            .enum_members()
+            .map(|member| member.mname.inner().inner().as_str())
+            .collect::<Vec<_>>();
+
+        assert_eq!(members, ["One", "Two"]);
+        assert_eq!(collection.record[0].record_type.as_deref(), Some("Example.Rule"));
+    }
 
     #[test]
     fn enum_member_expressions_support_elements_and_flags() {

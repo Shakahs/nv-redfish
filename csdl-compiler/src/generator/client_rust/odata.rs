@@ -25,6 +25,12 @@ pub struct Libraries {
     pub roots: BTreeMap<String, String>,
     pub types: BTreeMap<String, String>,
     pub permission_type: String,
+    /// The term whose record on the container is the service's permission catalog.
+    pub permission_mapping: String,
+    /// The Scala package every generated package sits in.
+    pub scala_package: String,
+    /// The Scala package of the runtime the generated declarations use.
+    pub scala_runtime: String,
     pub optional_collection: String,
     pub sparse: String,
     pub local_date_time: String,
@@ -50,11 +56,11 @@ struct Module<'a> {
     libraries: &'a Libraries,
 }
 
-fn annotation<'a>(annotations: &'a [Annotation], term: &str) -> Option<&'a Annotation> {
+pub(crate) fn annotation<'a>(annotations: &'a [Annotation], term: &str) -> Option<&'a Annotation> {
     annotations.iter().find(|value| value.term.to_string() == term)
 }
 
-fn flag(annotations: &[Annotation], term: &str) -> bool {
+pub(crate) fn flag(annotations: &[Annotation], term: &str) -> bool {
     annotation(annotations, term).and_then(|value| value.bool_value) == Some(true)
 }
 
@@ -79,14 +85,49 @@ fn primitive(name: &str) -> Result<TokenStream> {
     })
 }
 
-fn records<'a>(record: &'a AnnotationRecord, name: &str) -> &'a [AnnotationRecord] {
+pub(crate) fn records<'a>(record: &'a AnnotationRecord, name: &str) -> &'a [AnnotationRecord] {
     record.property_value(name).and_then(|value| value.collection.as_ref())
         .map_or(&[], |items| items.record.as_slice())
 }
 
-fn string<'a>(record: &'a AnnotationRecord, name: &str) -> Result<&'a str> {
+pub(crate) fn string<'a>(record: &'a AnnotationRecord, name: &str) -> Result<&'a str> {
     record.property_value(name).and_then(|value| value.string_value.as_deref())
         .ok_or_else(|| Error::other(format!("missing {name} in annotation record")))
+}
+
+/// A permission and the properties it restricts.
+pub(crate) type PermissionScope<'a> = (&'a str, Option<&'a str>);
+
+/// The scopes each security scheme requires under a restriction.
+pub(crate) fn declared_permissions(restriction: &AnnotationRecord) -> Result<Vec<(&str, Vec<PermissionScope<'_>>)>> {
+    let alternatives = records(restriction, "Permissions").iter().map(|record| {
+        let scopes = records(record, "Scopes").iter().map(|scope| Ok((string(scope, "Scope")?,
+            scope.property_value("RestrictedProperties").and_then(|field| field.string_value.as_deref()),
+        ))).collect::<Result<Vec<_>>>()?;
+        if scopes.is_empty() { return Err(Error::other("empty permission scope list")); }
+        Ok((string(record, "SchemeName")?, scopes))
+    }).collect::<Result<Vec<_>>>()?;
+    if alternatives.is_empty() { return Err(Error::other("resource has no permissions")); }
+    Ok(alternatives)
+}
+
+/// The HTTP status and qualified type of every failure a restriction describes.
+pub(crate) fn declared_failures<'a>(owner: &str, restriction: &'a AnnotationRecord) -> Result<Vec<(&'a str, &'a str)>> {
+    let mut failures = Vec::new();
+    for response in records(restriction, "ErrorResponses") {
+        let status = string(response, "StatusCode")?;
+        let described = failures.len();
+        let links = annotation(&response.annotations, "Core.Links").and_then(|links| links.collection.as_ref());
+        for link in links.into_iter().flat_map(|links| &links.record) {
+            if string(link, "rel")? == "describedby" {
+                failures.push((status, string(link, "href")?.trim_start_matches('#')));
+            }
+        }
+        if failures.len() == described {
+            return Err(Error::other(format!("{owner} has no error type for {status}")));
+        }
+    }
+    Ok(failures)
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -654,19 +695,14 @@ impl Module<'_> {
 
     fn permissions(&self, restriction: &AnnotationRecord, member: &Ident) -> Result<TokenStream> {
         let permission = self.type_path(&self.libraries.permission_type)?;
-        let alternatives = records(restriction, "Permissions").iter().map(|record| {
-            let scheme = string(record, "SchemeName")?;
-            let scopes = records(record, "Scopes").iter().map(|scope| {
-                let value = escaped(&to_camel(string(scope, "Scope")?));
-                let fields = scope.property_value("RestrictedProperties")
-                    .and_then(|field| field.string_value.as_ref())
-                    .map_or_else(|| quote!(None), |fields| quote!(Some(#fields)));
-                Ok(quote!((#permission::#value, #fields)))
-            }).collect::<Result<Vec<_>>>()?;
-            if scopes.is_empty() { return Err(Error::other("empty permission scope list")); }
-            Ok(quote!((#scheme, &[#(#scopes),*])))
-        }).collect::<Result<Vec<_>>>()?;
-        if alternatives.is_empty() { return Err(Error::other("resource has no permissions")); }
+        let alternatives = declared_permissions(restriction)?.into_iter().map(|(scheme, scopes)| {
+            let scopes = scopes.into_iter().map(|(scope, fields)| {
+                let value = escaped(&to_camel(scope));
+                let fields = fields.map_or_else(|| quote!(None), |fields| quote!(Some(#fields)));
+                quote!((#permission::#value, #fields))
+            });
+            quote!((#scheme, &[#(#scopes),*]))
+        });
         Ok(quote! {
             pub const #member: &'static [(&'static str, &'static [(#permission, Option<&'static str>)])] =
                 &[#(#alternatives),*];
@@ -677,25 +713,16 @@ impl Module<'_> {
         let error = format_ident!("{}Error", name);
         let mut cases = TokenStream::new();
         let mut decode = TokenStream::new();
-        for response in records(restriction, "ErrorResponses") {
-            let status = string(response, "StatusCode")?;
-            let links = annotation(&response.annotations, "Core.Links")
-                .and_then(|a| a.collection.as_ref())
-                .ok_or_else(|| Error::other(format!("{name} has no error links for {status}")))?;
-            for link in &links.record {
-                if string(link, "rel")? == "describedby" {
-                    let qualified = string(link, "href")?.trim_start_matches('#');
-                    let ty = self.type_path(qualified)?;
-                    let local = qualified.rsplit('.').next().unwrap_or(qualified);
-                    let case = format_ident!("Http{}{}", status, rust_name(local));
-                    cases.extend(quote!(#case(#ty),));
-                    let number = status.parse::<u16>().map_err(Error::other)?;
-                    decode.extend(quote! {
-                        (#number, #qualified | #local) =>
-                            ::serde_json::from_value(error.clone()).ok().map(Self::#case),
-                    });
-                }
-            }
+        for (status, qualified) in declared_failures(&name.to_string(), restriction)? {
+            let ty = self.type_path(qualified)?;
+            let local = qualified.rsplit('.').next().unwrap_or(qualified);
+            let case = format_ident!("Http{}{}", status, rust_name(local));
+            cases.extend(quote!(#case(#ty),));
+            let number = status.parse::<u16>().map_err(Error::other)?;
+            decode.extend(quote! {
+                (#number, #qualified | #local) =>
+                    ::serde_json::from_value(error.clone()).ok().map(Self::#case),
+            });
         }
         Ok(quote! {
             #[derive(Debug)] pub enum #error { #cases }
