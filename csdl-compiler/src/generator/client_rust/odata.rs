@@ -28,6 +28,10 @@ pub struct Libraries {
     pub optional_collection: String,
     pub sparse: String,
     pub local_date_time: String,
+    /// The library that states what a domain type holds and how it presents.
+    pub domain_values: String,
+    pub sensitive: String,
+    pub unit_price: String,
 }
 
 #[derive(Deserialize)]
@@ -91,6 +95,76 @@ struct DomainRules {
     limit: Option<usize>,
     minimum: Option<i64>,
     maximum: Option<i64>,
+    /// A property of this type states its currency.
+    currency: bool,
+}
+
+/// The traits each generated domain type implements, and the kinds of value it can hold.
+fn domain_value_traits() -> TokenStream {
+    let primitives: Vec<_> = [
+        (quote!(String), quote!(Text), quote!(C::text(self))),
+        (quote!(i16), quote!(Count), quote!(C::count(i64::from(*self)))),
+        (quote!(i32), quote!(Count), quote!(C::count(i64::from(*self)))),
+        (quote!(i64), quote!(Count), quote!(C::count(*self))),
+        (quote!(bool), quote!(Flag), quote!(C::flag(*self))),
+        (quote!(f64), quote!(Measure), quote!(C::measure(self))),
+        (quote!(::bigdecimal::BigDecimal), quote!(Measure), quote!(C::measure(self))),
+        (quote!(::jiff::civil::Date), quote!(Day), quote!(C::day(*self))),
+        (quote!(::jiff::Timestamp), quote!(Moment), quote!(C::moment(*self))),
+    ].into_iter().map(|(ty, kind, cell)| quote! {
+        impl DomainValue for #ty {
+            const VALUE_KIND: DomainValueKind = DomainValueKind::#kind;
+            fn present_domain_value<C: DomainScalarCell>(&self) -> Option<C> { Some(#cell) }
+        }
+    }).collect();
+    quote! {
+        /// What a domain type holds. A grid chooses a column's filter and aggregations from it.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum DomainValueKind {
+            Text,
+            Count,
+            Money,
+            Measure,
+            Flag,
+            /// A calendar date.
+            Day,
+            /// A local date and time.
+            WallClock,
+            /// An instant.
+            Moment,
+        }
+
+        /// The frontend supplies the presentation shared by every domain scalar of a kind.
+        pub trait DomainScalarCell: Sized {
+            fn text(value: &dyn ::std::fmt::Display) -> Self;
+            fn count(value: i64) -> Self;
+            /// A number the contract labels, else the number itself.
+            fn coded_count(value: i64, label: Option<&'static str>) -> Self;
+            /// A code and the contract's label for it.
+            fn coded(code: &'static str, label: &'static str) -> Self;
+            fn money(value: &::bigdecimal::BigDecimal) -> Self;
+            /// A unit price, with fractional cents retained.
+            fn unit_price(value: &::bigdecimal::BigDecimal) -> Self;
+            fn measure(value: &dyn ::std::fmt::Display) -> Self;
+            fn flag(value: bool) -> Self;
+            fn day(value: ::jiff::civil::Date) -> Self;
+            fn wall_clock(value: ::jiff::civil::DateTime) -> Self;
+            fn moment(value: ::jiff::Timestamp) -> Self;
+        }
+
+        /// A value the frontend can show. A type the contract marks sensitive does not implement it.
+        pub trait DomainValue {
+            const VALUE_KIND: DomainValueKind = DomainValueKind::Text;
+            /// The CSDL name of this type. A plain EDM value has none.
+            const TYPE_NAME: Option<&'static str> = None;
+
+            /// The ordinary presentation of this type. A complex type or an unlabelled enumeration
+            /// has none, so the frontend has to supply it.
+            fn present_domain_value<C: DomainScalarCell>(&self) -> Option<C> { None }
+        }
+
+        #(#primitives)*
+    }
 }
 
 fn domain_rules(service: &ODataService<'_>) -> Result<BTreeMap<String, DomainRules>> {
@@ -104,6 +178,7 @@ fn domain_rules(service: &ODataService<'_>) -> Result<BTreeMap<String, DomainRul
         let mut usage = DomainRules {
             pattern: annotation(annotations, "Validation.Pattern").and_then(|a| a.string.clone()),
             limit: length.filter(|l| *l != "max").map(str::parse).transpose().map_err(Error::other)?,
+            currency: annotation(annotations, "Measures.ISOCurrency").is_some(),
             ..DomainRules::default()
         };
         if let Some(condition) = annotation(annotations, "Validation.Constraint")
@@ -124,11 +199,13 @@ fn domain_rules(service: &ODataService<'_>) -> Result<BTreeMap<String, DomainRul
         }
         let previous = rules.entry(name.clone()).or_insert_with(|| DomainRules {
             pattern: usage.pattern.clone(), limit: usage.limit, minimum: usage.minimum, maximum: usage.maximum,
+            currency: usage.currency,
         });
         if previous.pattern != usage.pattern || previous.minimum != usage.minimum || previous.maximum != usage.maximum {
             return Err(Error::other(format!("inconsistent constraints on {name} at {field}")));
         }
         if previous.limit != usage.limit { previous.limit = None; }
+        previous.currency |= usage.currency;
         Ok(())
     };
     for declaration in service.types.values() {
@@ -289,12 +366,14 @@ impl Module<'_> {
                         Self::#constant.read(self).visit(visitor)
                     }
                 });
-            } else if record_type && matches!(ty, OneOrCollection::One(_))
-                && matches!(property.attrs, PropertyAttrs::NavigationProperty(_))
-            {
+            } else if matches!(ty, OneOrCollection::One(_)) {
+                let holder = match &property.attrs {
+                    PropertyAttrs::StructuralProperty(_) => quote!(ProjectedComplexProperty),
+                    PropertyAttrs::NavigationProperty(_) => quote!(ProjectedNavigation),
+                };
                 visitors.extend(quote! {
-                    pub const #constant: ::odata_protocol::ProjectedNavigation<#name, #value, #groupable, #aggregatable> =
-                        ::odata_protocol::ProjectedNavigation::new(&#name::#constant, |row| &row.#field);
+                    pub const #constant: ::odata_protocol::#holder<#name, #value, #groupable, #aggregatable> =
+                        ::odata_protocol::#holder::new(&#name::#constant, |row| &row.#field);
                 });
             }
             Ok(quote! {
@@ -305,7 +384,10 @@ impl Module<'_> {
         Ok(quote! {
             pub struct #name { #(#fields)* }
             impl #name { #(#selectors)* }
-            impl ::odata_protocol::Projectable for #name { type Projection = #projection; }
+            impl ::odata_protocol::Projectable for #name {
+                type Projection = #projection;
+                fn aggregate_values(row: &Self::Projection) -> &::odata_protocol::AggregateValues { &row.aggregate_values }
+            }
             #[derive(Clone, Debug, PartialEq, ::serde::Deserialize)]
             pub struct #projection {
                 #projected_fields
@@ -316,10 +398,70 @@ impl Module<'_> {
         })
     }
 
+    /// State what a value type holds and how it ordinarily presents.
+    ///
+    /// A sensitive type has no implementation, so a consumer cannot show it.
+    fn domain_value(&self, name: &Ident, ty: &ServiceType<'_>, rules: Option<&DomainRules>) -> Result<TokenStream> {
+        let (kind, presentation) = match ty {
+            ServiceType::Entity(_) => return Ok(TokenStream::new()),
+            ServiceType::Value(Type::ComplexType(_)) => (quote!(Text), None),
+            ServiceType::Value(Type::EnumType(codes)) => {
+                if flag(&codes.annotations, &self.libraries.sensitive) { return Ok(TokenStream::new()); }
+                let labelled = !self.code_labels(&codes.annotations)?.is_empty();
+                (quote!(Text), labelled.then(|| quote!(Some(C::coded(self.code(), self.label())))))
+            }
+            ServiceType::Value(Type::TypeDefinition(scalar)) => {
+                if flag(&scalar.annotations, &self.libraries.sensitive) { return Ok(TokenStream::new()); }
+                let underlying = scalar.underlying_type.to_string();
+                let currency = rules.is_some_and(|rules| rules.currency);
+                if currency && underlying != "Edm.Decimal" {
+                    return Err(Error::other(format!("{name} has a currency but holds {underlying}")));
+                }
+                let (kind, presentation) = match underlying.as_str() {
+                    "Edm.String" if flag(&scalar.annotations, &self.libraries.local_date_time) =>
+                        (quote!(WallClock), quote!(Some(C::wall_clock(self.0)))),
+                    "Edm.String" => (quote!(Text), quote!(Some(C::text(self)))),
+                    "Edm.Int16" | "Edm.Int32" | "Edm.Int64" => {
+                        let number = if underlying == "Edm.Int64" { quote!(self.into_inner()) }
+                            else { quote!(i64::from(self.into_inner())) };
+                        (quote!(Count), if self.code_labels(&scalar.annotations)?.is_empty() {
+                            quote!(Some(C::count(#number)))
+                        } else {
+                            quote!(Some(C::coded_count(#number, self.label())))
+                        })
+                    }
+                    "Edm.Boolean" => (quote!(Flag), quote!(Some(C::flag(self.into_inner())))),
+                    "Edm.Double" => (quote!(Measure), quote!(Some(C::measure(self)))),
+                    "Edm.Decimal" if flag(&scalar.annotations, &self.libraries.unit_price) =>
+                        (quote!(Money), quote!(Some(C::unit_price(&self.0)))),
+                    "Edm.Decimal" if currency => (quote!(Money), quote!(Some(C::money(&self.0)))),
+                    "Edm.Decimal" => (quote!(Measure), quote!(Some(C::measure(&self.0)))),
+                    "Edm.Date" => (quote!(Day), quote!(Some(C::day(self.0)))),
+                    "Edm.DateTimeOffset" => (quote!(Moment), quote!(Some(C::moment(self.0)))),
+                    _ => return Ok(TokenStream::new()),
+                };
+                (kind, Some(presentation))
+            }
+        };
+        let library = format_ident!("odata_rust_{}", self.libraries.domain_values);
+        let present = presentation.map(|cell| quote! {
+            fn present_domain_value<C: ::#library::DomainScalarCell>(&self) -> Option<C> { #cell }
+        });
+        let type_name = name.to_string();
+        Ok(quote! {
+            impl ::#library::DomainValue for #name {
+                const VALUE_KIND: ::#library::DomainValueKind = ::#library::DomainValueKind::#kind;
+                const TYPE_NAME: Option<&'static str> = Some(#type_name);
+                #present
+            }
+        })
+    }
+
     fn model(
         &self, service: &ODataService<'_>, qualified: QualifiedName<'_>, ty: &ServiceType<'_>, rules: Option<&DomainRules>,
     ) -> Result<TokenStream> {
         let name = rust_name(qualified.name.as_ref());
+        let domain_value = self.domain_value(&name, ty, rules)?;
         let definition = match ty {
             ServiceType::Entity(entity) => {
                 let mut properties: Vec<_> = entity.properties.iter().map(|p| (qualified, p)).collect();
@@ -439,6 +581,7 @@ impl Module<'_> {
                             PartialEq, PartialOrd, AsRef, Serialize, Deserialize))]
                         pub struct #name(#value);
                         #presentation
+                        #domain_value
                     });
                 }
                 let decimal = (underlying == "Edm.Decimal")
@@ -481,19 +624,32 @@ impl Module<'_> {
                 }
             }
             ServiceType::Value(Type::ComplexType(record)) if record.is_abstract.into_inner() => {
-                let cases = service.types.iter().filter_map(|(child, declaration)| {
+                let (cases, casts): (Vec<_>, Vec<_>) = service.types.iter().filter_map(|(child, declaration)| {
                     let ServiceType::Value(Type::ComplexType(derived)) = declaration else { return None };
                     if QualifiedName::from(derived.base_type.as_ref()?) != qualified { return None; }
                     let wire = format!("#{child}");
                     let alias = child.to_string();
-                    let case = rust_name(child.name.as_ref());
-                    Some(quote!(#[serde(rename = #wire, alias = #alias)] #case(Box<#case>),))
-                });
-                quote!(#[serde(tag = "@odata.type")] pub enum #name { #(#cases)* })
+                    let local: &str = child.name.as_ref();
+                    let case = rust_name(local);
+                    // A path reaches a derived type's own properties through a cast segment, the type's qualified name.
+                    let distinct = local.strip_prefix(qualified.name.as_ref() as &str).map_or(local, |rest| rest.trim_start_matches('_'));
+                    let constant = format_ident!("{}", to_snake(distinct).to_ascii_uppercase());
+                    Some((
+                        quote!(#[serde(rename = #wire, alias = #alias)] #case(Box<#case>),),
+                        quote! {
+                            pub const #constant: ::odata_protocol::Property<Self, #case, false, false> =
+                                ::odata_protocol::Property::new(#alias, ::odata_protocol::Literal::Json);
+                        },
+                    ))
+                }).unzip();
+                quote! {
+                    #[serde(tag = "@odata.type")] pub enum #name { #(#cases)* }
+                    impl #name { #(#casts)* }
+                }
             }
             ServiceType::Value(Type::ComplexType(record)) => self.record(service, &name, &record.properties.iter().map(|p| (qualified, p)).collect::<Vec<_>>())?,
         };
-        Ok(quote!(#[derive(Clone, Debug, PartialEq, ::serde::Serialize, ::serde::Deserialize)] #definition))
+        Ok(quote!(#[derive(Clone, Debug, PartialEq, ::serde::Serialize, ::serde::Deserialize)] #definition #domain_value))
     }
 
     fn permissions(&self, restriction: &AnnotationRecord, member: &Ident) -> Result<TokenStream> {
@@ -713,7 +869,7 @@ pub fn generate_libraries(
     service: &ODataService<'_>, libraries: &Libraries,
 ) -> Result<BTreeMap<String, TokenStream>> {
     let rules = domain_rules(service)?;
-    let mut sources = BTreeMap::<String, TokenStream>::new();
+    let mut sources = BTreeMap::from([(libraries.domain_values.clone(), domain_value_traits())]);
     let mut namespaces = BTreeMap::<(&String, String), TokenStream>::new();
     for (qualified, ty) in &service.types {
         if let Some(library) = libraries.types.get(&qualified.to_string()) {
