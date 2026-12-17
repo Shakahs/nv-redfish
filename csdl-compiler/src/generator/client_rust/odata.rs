@@ -4,7 +4,7 @@
 use crate::compiler::service::{ODataService, Resource, ServiceType};
 use crate::compiler::QualifiedName;
 use crate::edmx::property::PropertyAttrs;
-use crate::edmx::{Annotation, AnnotationRecord, Property, Type, TypeName};
+use crate::edmx::{Annotation, AnnotationRecord, EntitySet, Property, Type, TypeDefinition, TypeName};
 use crate::generator::casemungler::{to_camel, to_snake};
 use crate::generator::common_rust::{ident::escaped, StructFieldName};
 use crate::{IsNullable, OneOrCollection};
@@ -130,6 +130,45 @@ pub(crate) fn declared_failures<'a>(owner: &str, restriction: &'a AnnotationReco
     Ok(failures)
 }
 
+/// One of the values a domain type can hold.
+struct ListedValue {
+    /// The name the generated variant takes.
+    member: String,
+    /// The text a request or response carries.
+    wire: String,
+    code: String,
+    label: Option<String>,
+}
+
+/// The values a text type definition allows, each with the name and description the contract gives it.
+fn allowed_values(scalar: &TypeDefinition) -> Result<Vec<ListedValue>> {
+    let values = annotation(&scalar.annotations, "Validation.AllowedValues").and_then(|term| term.collection.as_ref());
+    values.into_iter().flat_map(|values| &values.record).map(|value| {
+        let code = string(value, "Value")?.to_owned();
+        let described = |term| annotation(&value.annotations, term).and_then(|entry| entry.string.clone());
+        Ok(ListedValue {
+            member: described("Core.SymbolicName").unwrap_or_else(|| code.clone()),
+            label: described("Core.Description"),
+            wire: code.clone(),
+            code,
+        })
+    }).collect()
+}
+
+/// The message for a text property that cannot be left blank.
+fn required_message<'a>(annotations: &'a [Annotation], field: &str) -> Option<&'a str> {
+    let constraint = annotation(annotations, "Validation.Constraint")?.record.as_ref()?;
+    let condition = constraint.property_value("Condition")?.apply.as_ref()?;
+    let refuses_blank = condition.function == "odata.matchesPattern" && condition.path.as_deref() == Some(field)
+        && condition.string.as_deref() == Some(r"\S");
+    refuses_blank.then(|| constraint.property_value("FailureMessage")?.string_value.as_deref()).flatten()
+}
+
+/// The longest text a property can hold, unless it is unlimited.
+fn length_limit(length: Option<&str>) -> Result<Option<usize>> {
+    length.filter(|length| *length != "max").map(str::parse).transpose().map_err(Error::other)
+}
+
 #[derive(Default, PartialEq, Eq)]
 struct DomainRules {
     pattern: Option<String>,
@@ -218,11 +257,13 @@ fn domain_rules(service: &ODataService<'_>) -> Result<BTreeMap<String, DomainRul
         let name = ty.inner().to_string();
         let mut usage = DomainRules {
             pattern: annotation(annotations, "Validation.Pattern").and_then(|a| a.string.clone()),
-            limit: length.filter(|l| *l != "max").map(str::parse).transpose().map_err(Error::other)?,
+            limit: length_limit(length)?,
             currency: annotation(annotations, "Measures.ISOCurrency").is_some(),
             ..DomainRules::default()
         };
-        if let Some(condition) = annotation(annotations, "Validation.Constraint")
+        // Stored records can lack a value that an edit has to supply, so the property states this rule and not its type.
+        let optional_when_stored = required_message(annotations, field).is_some();
+        if let Some(condition) = annotation(annotations, "Validation.Constraint").filter(|_| !optional_when_stored)
             .and_then(|a| a.record.as_ref()).and_then(|r| r.property_value("Condition")) {
             let nullable = condition.or.as_ref();
             if nullable.is_some_and(|o| !o.eq.as_ref().is_some_and(|eq| eq.path == field && eq.null.is_some())) {
@@ -417,9 +458,19 @@ impl Module<'_> {
                         ::odata_protocol::#holder::new(&#name::#constant, |row| &row.#field);
                 });
             }
+            let mut rules = TokenStream::new();
+            if let PropertyAttrs::StructuralProperty(p) = &property.attrs {
+                if let Some(limit) = length_limit(p.max_length.as_deref())? {
+                    let limit = proc_macro2::Literal::usize_unsuffixed(limit);
+                    rules.extend(quote!(.with_max_length(#limit)));
+                }
+                if let Some(message) = required_message(&p.annotations, wire) {
+                    rules.extend(quote!(.with_required_message(#message)));
+                }
+            }
             Ok(quote! {
                 pub const #constant: ::odata_protocol::#marker<Self, #value, #groupable, #aggregatable> =
-                    ::odata_protocol::#marker::new(#wire, #literal);
+                    ::odata_protocol::#marker::new(#wire, #literal) #rules;
             })
         }).collect::<Result<Vec<_>>>()?;
         Ok(quote! {
@@ -455,10 +506,14 @@ impl Module<'_> {
                 if flag(&scalar.annotations, &self.libraries.sensitive) { return Ok(TokenStream::new()); }
                 let underlying = scalar.underlying_type.to_string();
                 let currency = rules.is_some_and(|rules| rules.currency);
+                let listed = allowed_values(scalar)?;
                 if currency && underlying != "Edm.Decimal" {
                     return Err(Error::other(format!("{name} has a currency but holds {underlying}")));
                 }
                 let (kind, presentation) = match underlying.as_str() {
+                    "Edm.String" if listed.iter().any(|value| value.label.is_some()) =>
+                        (quote!(Text), quote!(Some(C::coded(self.code(), self.label())))),
+                    "Edm.String" if !listed.is_empty() => (quote!(Text), quote!(None)),
                     "Edm.String" if flag(&scalar.annotations, &self.libraries.local_date_time) =>
                         (quote!(WallClock), quote!(Some(C::wall_clock(self.0)))),
                     "Edm.String" => (quote!(Text), quote!(Some(C::text(self)))),
@@ -567,6 +622,13 @@ impl Module<'_> {
                     }
                 }
             }
+            ServiceType::Value(Type::TypeDefinition(scalar)) if !allowed_values(scalar)?.is_empty() => {
+                let underlying = scalar.underlying_type.to_string();
+                if underlying != "Edm.String" {
+                    return Err(Error::other(format!("{qualified} lists values but holds {underlying}")));
+                }
+                Self::value_list(&name, &allowed_values(scalar)?)?
+            }
             ServiceType::Value(Type::TypeDefinition(scalar)) => {
                 let underlying = scalar.underlying_type.to_string();
                 let value = if flag(&scalar.annotations, &self.libraries.local_date_time) {
@@ -631,38 +693,16 @@ impl Module<'_> {
             }
             ServiceType::Value(Type::EnumType(codes)) => {
                 let labels = self.code_labels(&codes.annotations)?;
-                let mut members = TokenStream::new();
-                let mut keys = TokenStream::new();
-                let mut parsing = TokenStream::new();
-                let mut descriptions = TokenStream::new();
-                let mut seen = std::collections::BTreeSet::new();
-                for member in &codes.members {
+                let values = codes.members.iter().map(|member| {
                     let original = member.name.to_string();
-                    let variant = escaped(&to_camel(&original));
                     let code = annotation(&member.annotations, &self.libraries.enum_value)
-                        .and_then(|entry| entry.string.as_ref()).unwrap_or(&original);
-                    if !seen.insert(code.clone()) {
-                        return Err(Error::other(format!("Duplicate code {code} on {name}")));
+                        .and_then(|entry| entry.string.clone()).unwrap_or_else(|| original.clone());
+                    if !labels.is_empty() && !labels.contains_key(&code) {
+                        return Err(Error::other(format!("Missing label for {name}.{code}")));
                     }
-                    members.extend(quote!(#[serde(rename = #original)] #variant,));
-                    keys.extend(quote!(Self::#variant => #code,));
-                    parsing.extend(quote!(#code => Some(Self::#variant),));
-                    if !labels.is_empty() {
-                        let label = labels.get(code).ok_or_else(|| Error::other(format!("Missing label for {name}.{code}")))?;
-                        descriptions.extend(quote!(Self::#variant => #label,));
-                    }
-                }
-                let label = (!labels.is_empty()).then(|| quote! {
-                    pub const fn label(&self) -> &'static str { match self { #descriptions } }
-                });
-                quote! {
-                    #[derive(Copy, Eq, Hash)] pub enum #name { #members }
-                    impl #name {
-                        pub const fn code(&self) -> &'static str { match self { #keys } }
-                        pub fn from_code(code: &str) -> Option<Self> { match code { #parsing _ => None } }
-                        #label
-                    }
-                }
+                    Ok(ListedValue { label: labels.get(&code).cloned(), member: original.clone(), wire: original, code })
+                }).collect::<Result<Vec<_>>>()?;
+                Self::value_list(&name, &values)?
             }
             ServiceType::Value(Type::ComplexType(record)) if record.is_abstract.into_inner() => {
                 let (cases, casts): (Vec<_>, Vec<_>) = service.types.iter().filter_map(|(child, declaration)| {
@@ -691,6 +731,84 @@ impl Module<'_> {
             ServiceType::Value(Type::ComplexType(record)) => self.record(service, &name, &record.properties.iter().map(|p| (qualified, p)).collect::<Vec<_>>())?,
         };
         Ok(quote!(#[derive(Clone, Debug, PartialEq, ::serde::Serialize, ::serde::Deserialize)] #definition #domain_value))
+    }
+
+    /// An enumeration of the values a type can hold.
+    fn value_list(name: &Ident, values: &[ListedValue]) -> Result<TokenStream> {
+        let labelled = values.iter().any(|value| value.label.is_some());
+        let mut members = TokenStream::new();
+        let mut variants = TokenStream::new();
+        let mut keys = TokenStream::new();
+        let mut parsing = TokenStream::new();
+        let mut descriptions = TokenStream::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for ListedValue { member, wire, code, label } in values {
+            if !seen.insert(code) {
+                return Err(Error::other(format!("Duplicate code {code} on {name}")));
+            }
+            let variant = escaped(&to_camel(member));
+            members.extend(quote!(#[serde(rename = #wire)] #variant,));
+            variants.extend(quote!(Self::#variant,));
+            keys.extend(quote!(Self::#variant => #code,));
+            parsing.extend(quote!(#code => Some(Self::#variant),));
+            if labelled {
+                let label = label.as_ref().ok_or_else(|| Error::other(format!("Missing label for {name}.{code}")))?;
+                descriptions.extend(quote!(Self::#variant => #label,));
+            }
+        }
+        let label = labelled.then(|| quote! {
+            pub const fn label(&self) -> &'static str { match self { #descriptions } }
+        });
+        Ok(quote! {
+            #[derive(Copy, Eq, Hash)] pub enum #name { #members }
+            impl #name {
+                /// Every value, in the order the contract lists them.
+                pub const VALUES: &'static [Self] = &[#variants];
+                pub const fn code(&self) -> &'static str { match self { #keys } }
+                pub fn from_code(code: &str) -> Option<Self> { match code { #parsing _ => None } }
+                #label
+            }
+        })
+    }
+
+    /// The columns a request may change on a stored record, when the collection accepts edits.
+    fn record_update(&self, service: &ODataService<'_>, set: &EntitySet, name: &Ident) -> Result<TokenStream> {
+        let Some(restriction) = annotation(&set.annotations, "Capabilities.UpdateRestrictions")
+            .and_then(|term| term.record.as_ref())
+            .filter(|record| record.property_value("Updatable").and_then(|value| value.bool_value) == Some(true))
+        else { return Ok(TokenStream::new()) };
+        let mut columns = std::collections::BTreeSet::new();
+        for (_, scopes) in declared_permissions(restriction)? {
+            for (_, properties) in scopes {
+                columns.extend(properties.into_iter().flat_map(|properties| properties.split(',')));
+            }
+        }
+        let mut fields = TokenStream::new();
+        let mut declared = service.types.get(&QualifiedName::from(&set.entity_type));
+        while let Some(ServiceType::Entity(entity)) = declared {
+            for property in &entity.properties {
+                let PropertyAttrs::StructuralProperty(column) = &property.attrs else { continue };
+                let wire = property.name.inner().inner();
+                if !columns.remove(wire.as_str()) { continue; }
+                let field = StructFieldName::new_property(&property.name);
+                let (value, _) = self.field_type(&column.ptype, Some(IsNullable::new(false)), false, &column.annotations)?;
+                fields.extend(quote! {
+                    #[serde(rename = #wire, skip_serializing_if = "::odata_protocol::FieldChange::is_unchanged")]
+                    pub #field: ::odata_protocol::FieldChange<#value>,
+                });
+            }
+            declared = entity.base_type.as_ref().and_then(|base| service.types.get(&QualifiedName::from(base)));
+        }
+        if let Some(column) = columns.first() {
+            return Err(Error::other(format!("{name} can edit {column}, which {} does not declare", set.entity_type)));
+        }
+        let entity = rust_name(QualifiedName::from(&set.entity_type).name.as_ref());
+        let update = format_ident!("{}Update", entity);
+        Ok(quote! {
+            #[derive(Clone, Debug, Default, PartialEq, ::serde::Serialize)]
+            pub struct #update { #fields }
+            impl ::odata_protocol::EditableEntitySet for #name { type Update = #update; }
+        })
     }
 
     fn permissions(&self, restriction: &AnnotationRecord, member: &Ident) -> Result<TokenStream> {
@@ -824,8 +942,10 @@ impl Module<'_> {
         };
         let collection = if let Some(item) = item {
             let row = self.type_path(&item.to_string())?;
-            let entity_set = matches!(resource, Resource::Collection(_))
-                .then(|| quote!(impl ::odata_protocol::EntitySet for #name {}));
+            let entity_set = if let Resource::Collection(set) = resource {
+                let update = self.record_update(service, set, &name)?;
+                quote!(impl ::odata_protocol::EntitySet for #name {} #update)
+            } else { TokenStream::new() };
             quote! {
                 impl ::odata_protocol::CollectionOperation for #name { type Row = #row; }
                 #entity_set

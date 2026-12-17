@@ -120,6 +120,16 @@ pub struct NullComparison {
     pub null: Option<()>,
 }
 
+/// A client-side function applied to one property and a text constant.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct TextFunction {
+    #[serde(rename = "@Function")]
+    pub function: String,
+    pub path: Option<String>,
+    pub string: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct PropertyValue {
     #[serde(rename = "Ge")]
@@ -128,6 +138,8 @@ pub struct PropertyValue {
     pub and: Option<IntegerRange>,
     #[serde(rename = "Or")]
     pub or: Option<NullableRange>,
+    #[serde(rename = "Apply")]
+    pub apply: Option<TextFunction>,
     #[serde(rename = "Collection")]
     pub collection: Option<AnnotationCollection>,
     #[serde(rename = "Record")]
