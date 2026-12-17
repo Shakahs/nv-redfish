@@ -81,6 +81,7 @@ pub mod qualified_name;
 pub mod redfish;
 /// Index over parsed schemas.
 pub mod schema_index;
+pub mod service;
 /// Compilation stack.
 pub mod stack;
 /// Traits useful during compilation.
