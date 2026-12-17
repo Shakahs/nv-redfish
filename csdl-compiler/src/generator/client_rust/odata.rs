@@ -280,11 +280,21 @@ impl Module<'_> {
             if !record_type && matches!(ty, OneOrCollection::One(_)) {
                 let visit = format_ident!("visit_{}", to_snake(wire));
                 visitors.extend(quote! {
+                    pub const #constant: ::odata_protocol::ProjectedProperty<#name, #value, #groupable, #aggregatable> =
+                        ::odata_protocol::ProjectedProperty::new(&#name::#constant, |row| &row.#field);
+
                     pub fn #visit<V: ::odata_protocol::DomainValueVisitor<#value>>(
                         &self, visitor: &V,
                     ) -> ::odata_protocol::Projected<V::Cell> {
-                        self.#field.visit(visitor)
+                        Self::#constant.read(self).visit(visitor)
                     }
+                });
+            } else if record_type && matches!(ty, OneOrCollection::One(_))
+                && matches!(property.attrs, PropertyAttrs::NavigationProperty(_))
+            {
+                visitors.extend(quote! {
+                    pub const #constant: ::odata_protocol::ProjectedNavigation<#name, #value, #groupable, #aggregatable> =
+                        ::odata_protocol::ProjectedNavigation::new(&#name::#constant, |row| &row.#field);
                 });
             }
             Ok(quote! {
@@ -313,14 +323,66 @@ impl Module<'_> {
         let definition = match ty {
             ServiceType::Entity(entity) => {
                 let mut properties: Vec<_> = entity.properties.iter().map(|p| (qualified, p)).collect();
+                let mut key = entity.key.as_ref();
                 let mut parent = entity.base_type.as_ref();
                 while let Some(base) = parent {
                     let Some(ServiceType::Entity(inherited)) = service.types.get(&QualifiedName::from(base))
                         else { return Err(Error::other(format!("unknown base entity {base}"))); };
+                    key = key.or(inherited.key.as_ref());
                     properties.extend(inherited.properties.iter().map(|p| (QualifiedName::from(base), p)));
                     parent = inherited.base_type.as_ref();
                 }
-                self.record(service, &name, &properties)?
+                let record = self.record(service, &name, &properties)?;
+                let mut key_fields = TokenStream::new();
+                let mut key_properties = TokenStream::new();
+                if let Some(key) = key {
+                    for reference in &key.property_ref {
+                        let path = reference.name.inner().inner();
+                        let mut parts = path.split('/');
+                        let first = parts.next().unwrap_or_default();
+                        let mut property = properties.iter().map(|(_, property)| *property)
+                            .find(|property| property.name.inner().inner() == first)
+                            .ok_or_else(|| Error::other(format!("unknown key field {qualified}/{path}")))?;
+                        for part in parts {
+                            let related = match &property.attrs {
+                                PropertyAttrs::StructuralProperty(property) => property.ptype.inner(),
+                                PropertyAttrs::NavigationProperty(property) => property.ptype.inner(),
+                            };
+                            let fields = match service.types.get(&QualifiedName::from(related)) {
+                                Some(ServiceType::Entity(entity)) => entity.properties.as_slice(),
+                                Some(ServiceType::Value(Type::ComplexType(record))) => record.properties.as_slice(),
+                                _ => &[],
+                            };
+                            property = fields.iter().find(|property| property.name.inner().inner() == part)
+                                .ok_or_else(|| Error::other(format!("unknown key field {qualified}/{path}")))?;
+                        }
+                        let PropertyAttrs::StructuralProperty(property) = &property.attrs else {
+                            return Err(Error::other(format!("key must end at a structural field: {qualified}/{path}")));
+                        };
+                        let key_name = reference.alias.as_ref().unwrap_or(&reference.name);
+                        let field = StructFieldName::new_property(key_name);
+                        let wire = field.rename();
+                        let value = self.type_path(&property.ptype.inner().to_string())?;
+                        let literal = Self::literal(service, &property.ptype);
+                        let aliased = reference.alias.is_some();
+                        key_fields.extend(quote!(#[serde(rename = #wire)] pub #field: #value,));
+                        key_properties.extend(quote!((#wire, #literal, #aliased),));
+                    }
+                }
+                if key_fields.is_empty() {
+                    record
+                } else {
+                    let key = format_ident!("{}Key", name);
+                    quote! {
+                        #record
+                        #[derive(Clone, Debug, PartialEq, ::serde::Serialize, ::serde::Deserialize)]
+                        pub struct #key { #key_fields }
+                        impl ::odata_protocol::KeyedEntity for #name {
+                            type Key = #key;
+                            const KEY_PROPERTIES: &'static [(&'static str, ::odata_protocol::Literal, bool)] = &[#key_properties];
+                        }
+                    }
+                }
             }
             ServiceType::Value(Type::TypeDefinition(scalar)) => {
                 let underlying = scalar.underlying_type.to_string();
@@ -579,7 +641,12 @@ impl Module<'_> {
         };
         let collection = if let Some(item) = item {
             let row = self.type_path(&item.to_string())?;
-            quote!(impl ::odata_protocol::CollectionOperation for #name { type Row = #row; })
+            let entity_set = matches!(resource, Resource::Collection(_))
+                .then(|| quote!(impl ::odata_protocol::EntitySet for #name {}));
+            quote! {
+                impl ::odata_protocol::CollectionOperation for #name { type Row = #row; }
+                #entity_set
+            }
         } else { TokenStream::new() };
         let kind = match resource {
             Resource::Collection(_) => quote!(EntitySet),
