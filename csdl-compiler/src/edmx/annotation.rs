@@ -80,7 +80,42 @@ impl AnnotationRecord {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct IntegerComparison {
+    pub path: String,
+    pub int: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct IntegerRange {
+    pub ge: Option<IntegerComparison>,
+    pub le: Option<IntegerComparison>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct NullableRange {
+    pub eq: Option<NullComparison>,
+    pub ge: Option<IntegerComparison>,
+    pub and: Option<IntegerRange>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct NullComparison {
+    pub path: String,
+    pub null: Option<()>,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct PropertyValue {
+    #[serde(rename = "Ge")]
+    pub ge: Option<IntegerComparison>,
+    #[serde(rename = "And")]
+    pub and: Option<IntegerRange>,
+    #[serde(rename = "Or")]
+    pub or: Option<NullableRange>,
     #[serde(rename = "Collection")]
     pub collection: Option<AnnotationCollection>,
     #[serde(rename = "Record")]
