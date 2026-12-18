@@ -975,6 +975,19 @@ impl Module<'_> {
         };
         let error = format_ident!("{}Error", name);
         let method = if matches!(resource, Resource::Action(..)) { "POST" } else { "GET" };
+        let resource_path = match resource {
+            Resource::Action(import, _) => annotation(&import.annotations, "Core.ResourcePath")
+                .map(|value| {
+                    let path = value.string.as_deref().ok_or_else(|| Error::other(format!("{wire} has a non-string Core.ResourcePath")))?;
+                    for part in path.split('/') {
+                        if part.is_empty() || part == "." || part == ".." || part.contains(['{', '}']) {
+                            return Err(Error::other(format!("{wire} has an invalid Core.ResourcePath")));
+                        }
+                    }
+                    Ok(quote!(Some(#path)))
+                }).transpose()?.unwrap_or_else(|| quote!(None)),
+            _ => quote!(None),
+        };
         let restriction = annotation(annotations, term).and_then(|a| a.record.as_ref())
             .ok_or_else(|| Error::other(format!("{wire} has no {term}")))?;
         let permissions = self.permissions(restriction, &format_ident!("PERMISSIONS"))?;
@@ -999,6 +1012,7 @@ impl Module<'_> {
                 type Error = #error;
                 const NAME: &'static str = #wire;
                 const RESOURCE: ::odata_protocol::Resource = ::odata_protocol::Resource::#kind;
+                const RESOURCE_PATH: Option<&'static str> = #resource_path;
                 const RESPONSE: ::odata_protocol::ResponseShape = ::odata_protocol::ResponseShape::#shape;
                 fn decode_error(status: u16, code: &str, error: &::serde_json::Value) -> Option<Self::Error> {
                     #error::decode(status, code, error)

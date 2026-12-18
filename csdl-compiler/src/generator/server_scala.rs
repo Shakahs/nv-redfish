@@ -354,9 +354,24 @@ object {name} {{
         } else {
             self.operation_values(&fields, &output, &failures)?
         };
+        let path = match resource {
+            Resource::Action(import, _) | Resource::Function(import, _) =>
+                annotation(&import.annotations, "Core.ResourcePath").map(|value| {
+                    let path = value.string.as_deref().ok_or_else(|| Error::other(format!("{name} has a non-string Core.ResourcePath")))?;
+                    if path.split('/').any(|part| part.is_empty() || part == "." || part == ".." || part.contains(['{', '}'])) {
+                        return Err(Error::other(format!("{name} has an invalid Core.ResourcePath")));
+                    }
+                    Ok(path)
+                }).transpose()?,
+            Resource::Collection(_) => None,
+        };
+        let path = path.map(|path| serde_json::to_string(path).map(|path| format!(
+            "  final val Route = \"/api/\" + {path}\n  override val resourcePath = Some({path})\n")))
+            .transpose().map_err(Error::from)?.unwrap_or_default();
         Ok(format!("object {name}{parent} {{
   val method = \"{method}\"
   val resource = \"{name}\"
+{path}
   type Output = {output}
 {}{permissions}{by_key}  enum Failure {{
 {cases}  }}
