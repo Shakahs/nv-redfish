@@ -5,6 +5,7 @@ use crate::compiler::service::{ODataService, Resource, ServiceType};
 use crate::compiler::QualifiedName;
 use crate::edmx::annotation::PropertyValue;
 use crate::edmx::property::PropertyAttrs;
+use crate::edmx::entity_type::{EntityType, Key};
 use crate::edmx::{Action, Annotation, AnnotationRecord, ComplexType, EnumType, Property, Type, TypeDefinition, TypeName};
 use crate::generator::client_rust::odata::{
     annotation, declared_failures, declared_permissions, flag, records, string, Libraries,
@@ -21,9 +22,40 @@ const OPERATION_PERMISSIONS: &str = "operation_permissions";
 /// A JVM method has at most 255 parameter slots, and an instance method uses one for its receiver.
 const MAXIMUM_CONSTRUCTOR_FIELDS: usize = 253;
 
+/// The package of SAP's operation annotations.
+const EDM: &str = "_root_.com.sap.olingo.jpa.metadata.core.edm.annotation";
+/// The term naming the JPA entity class that stores an entity type.
+const JPA_ENTITY: &str = "ERP.JpaEntity";
+/// The term naming the domain record a stored row of an entity type reads as.
+const STORED_RECORD: &str = "ERP.StoredRecord";
+/// The term naming the repository whose givens convert between the stored record and its JPA entity.
+const RECORD_CONVERSIONS: &str = "ERP.RecordConversions";
+
 struct Field<'a> {
     name: &'a str,
     ty: String,
+}
+
+/// The persistence an entity type states in the CSDL.
+struct Persistence {
+    entity: String,
+    stored: String,
+    conversions: String,
+}
+
+/// One action a library serves: its handler method and its SAP action method.
+struct ServedAction {
+    /// The package of the JPA entity the action answers, which SAP scans for actions.
+    package: String,
+    conversions: String,
+    handler: String,
+    action: String,
+}
+
+/// The handler method of an action: its name with a lower-case first letter.
+fn handler_name(action: &str) -> String {
+    let mut letters = action.chars();
+    letters.next().map_or_else(String::new, |first| first.to_lowercase().chain(letters).collect())
 }
 
 struct Generator<'a> {
@@ -304,7 +336,7 @@ object {name} {{
         source
     }
 
-    fn operation_values(&self, fields: &[Field<'_>], output: &str, failures: &[(&str, &str)]) -> Result<String> {
+    fn operation_values(&self, fields: &[Field<'_>], output: &str, failures: &[(&str, &str, Option<&str>)]) -> Result<String> {
         let [value, reader, refusal] =
             ["ODataValue", "ODataFieldReader", "ODataRefusal"].map(|ty| self.runtime(ty));
         let mut reads = String::new();
@@ -312,8 +344,9 @@ object {name} {{
             let _ = writeln!(reads, "      parameters.readField[{ty}](\"{name}\"),");
         }
         let mut refusals = String::new();
-        for (status, failure) in failures {
-            let _ = writeln!(refusals, "    case Failure.Http{status}{}(reason) => {refusal}.describe[{}]({status}, reason)",
+        for (status, failure, payload_term) in failures {
+            let term = payload_term.map_or_else(String::new, |term| format!(", Some(\"{term}\")"));
+            let _ = writeln!(refusals, "    case Failure.Http{status}{}(reason) => {refusal}.describe[{}]({status}, reason{term})",
                 local_name(failure), self.type_name(failure)?);
         }
         Ok(format!("  def readInput(parameters: {reader}): Either[String, Input] =
@@ -332,21 +365,24 @@ object {name} {{
                 format!("Vector[{}]", self.type_name(&set.entity_type.to_string())?)),
             Resource::Action(_, operation) | Resource::Function(_, operation) => (&operation.annotations,
                 "Capabilities.OperationRestrictions", self.parameters(operation, false)?, self.result(operation)?),
+            // The bound record arrives in the URL. The body carries only the remaining parameters.
+            Resource::BoundAction(_, _, operation) => (&operation.annotations,
+                "Capabilities.OperationRestrictions", self.parameters(operation, true)?, self.result(operation)?),
         };
         let restriction = annotation(annotations, term).and_then(|term| term.record.as_ref())
             .ok_or_else(|| Error::other(format!("{name} has no {term}")))?;
         let (parent, method) = match resource {
             Resource::Collection(_) => (String::new(), "GET"),
             Resource::Function(..) => (format!(" extends {}", self.runtime("ODataOperation")), "GET"),
-            Resource::Action(..) => (format!(" extends {}", self.runtime("ODataOperation")), "POST"),
+            Resource::Action(..) | Resource::BoundAction(..) => (format!(" extends {}", self.runtime("ODataOperation")), "POST"),
         };
         let owner = name.to_string();
         let permissions = self.permissions(&owner, restriction, "permissions")?;
         let by_key = read_by_key(restriction)
             .map(|restriction| self.permissions(&owner, restriction, "keyPermissions")).transpose()?.unwrap_or_default();
-        let failures = declared_failures(&owner, restriction)?;
+        let failures = declared_failures(self.service, &owner, restriction)?;
         let mut cases = String::new();
-        for (status, failure) in &failures {
+        for (status, failure, _) in &failures {
             let _ = writeln!(cases, "    case Http{status}{}(reason: {})", local_name(failure), self.type_name(failure)?);
         }
         let values = if matches!(resource, Resource::Collection(_)) {
@@ -354,19 +390,9 @@ object {name} {{
         } else {
             self.operation_values(&fields, &output, &failures)?
         };
-        let path = match resource {
-            Resource::Action(import, _) | Resource::Function(import, _) =>
-                annotation(&import.annotations, "Core.ResourcePath").map(|value| {
-                    let path = value.string.as_deref().ok_or_else(|| Error::other(format!("{name} has a non-string Core.ResourcePath")))?;
-                    if path.split('/').any(|part| part.is_empty() || part == "." || part == ".." || part.contains(['{', '}'])) {
-                        return Err(Error::other(format!("{name} has an invalid Core.ResourcePath")));
-                    }
-                    Ok(path)
-                }).transpose()?,
-            Resource::Collection(_) => None,
-        };
+        let path = self.service.resource_paths.get(name.inner()).copied();
         let path = path.map(|path| serde_json::to_string(path).map(|path| format!(
-            "  final val Route = \"/api/\" + {path}\n  override val resourcePath = Some({path})\n")))
+            "  final val Route = {path}\n  override val resourcePath = Some({path})\n")))
             .transpose().map_err(Error::from)?.unwrap_or_default();
         Ok(format!("object {name}{parent} {{
   val method = \"{method}\"
@@ -377,6 +403,203 @@ object {name} {{
 {cases}  }}
 {values}}}
 ", Self::input(&fields)))
+    }
+
+    /// The entity type of the given name, with its base types' properties and key.
+    fn entity(&self, qualified: &str) -> Result<(&EntityType, Vec<&Property>, Option<&Key>)> {
+        let unknown = || Error::other(format!("{qualified} is not an entity type"));
+        let Some((_, ServiceType::Entity(entity))) =
+            self.service.types.iter().find(|(name, _)| name.to_string() == qualified) else { return Err(unknown()) };
+        let mut properties = entity.properties.iter().collect::<Vec<_>>();
+        let mut key = entity.key.as_ref();
+        let mut base = entity.base_type.as_ref();
+        while let Some(inherited) = base {
+            let Some(ServiceType::Entity(ancestor)) = self.service.types.get(&QualifiedName::from(inherited))
+                else { return Err(Error::other(format!("unknown base entity {inherited}"))); };
+            properties.extend(ancestor.properties.iter());
+            key = key.or(ancestor.key.as_ref());
+            base = ancestor.base_type.as_ref();
+        }
+        Ok((entity, properties, key))
+    }
+
+    /// The persistence an entity type states: its JPA entity class, the domain record a stored row reads as, and the
+    /// repository whose givens convert between them.
+    fn persistence(&self, qualified: &str) -> Result<Persistence> {
+        let (entity, _, _) = self.entity(qualified)?;
+        let stated = |term: &str| annotation(&entity.annotations, term).and_then(|value| value.string.clone())
+            .ok_or_else(|| Error::other(format!("{qualified} states no {term}")));
+        Ok(Persistence {
+            entity: stated(JPA_ENTITY)?,
+            stored: stated(STORED_RECORD)?,
+            conversions: stated(RECORD_CONVERSIONS)?,
+        })
+    }
+
+    /// The Scala type and JavaBeans getter of an entity's single key.
+    fn key(&self, qualified: &str) -> Result<(String, String)> {
+        let (_, properties, key) = self.entity(qualified)?;
+        let [reference] = key.map(|key| key.property_ref.as_slice()).unwrap_or_default() else {
+            return Err(Error::other(format!("{qualified} needs exactly one key property to bind an action")));
+        };
+        let name = reference.name.inner().inner();
+        let property = properties.iter().find(|property| property.name.inner().inner() == name)
+            .ok_or_else(|| Error::other(format!("unknown key field {qualified}/{name}")))?;
+        let PropertyAttrs::StructuralProperty(property) = &property.attrs else {
+            return Err(Error::other(format!("key must be a structural field: {qualified}/{name}")));
+        };
+        let ty = property.ptype.inner().to_string();
+        let underlying = match self.service.types.get(&QualifiedName::from(property.ptype.inner())) {
+            Some(ServiceType::Value(Type::TypeDefinition(scalar))) => scalar.underlying_type.to_string(),
+            _ => ty,
+        };
+        Ok((primitive(&underlying)?.to_owned(), format!("get{}", variant_name(name))))
+    }
+
+    /// The handler method and SAP action method of one action a library serves.
+    fn served_action(&self, resource: &Resource<'_>) -> Result<Option<ServedAction>> {
+        let (operation, binding) = match resource {
+            Resource::Action(_, operation) => (*operation, None),
+            Resource::BoundAction(set, _, operation) => (*operation, Some(set.entity_type.to_string())),
+            Resource::Collection(_) | Resource::Function(..) => return Ok(None),
+        };
+        let name = resource.name().to_string();
+        let operation_type = format!("_root_.{}.{}.operations.{name}", self.libraries.scala_package,
+            self.libraries.roots.get(&name).ok_or_else(|| Error::other(format!("unassigned resource {name}")))?);
+        let returned = match operation.return_type.as_ref().map(|result| &result.rtype) {
+            Some(OneOrCollection::One(ty)) => ty.to_string(),
+            _ => return Err(Error::other(format!("{name} must answer one record to be served"))),
+        };
+        let persistence = self.persistence(&returned)?;
+        let mut handler_parameters = Vec::new();
+        let mut sap_parameters = Vec::new();
+        let mut arguments = Vec::new();
+        if let Some(bound) = &binding {
+            let parameter = operation.parameters.first()
+                .ok_or_else(|| Error::other(format!("{name} has no binding parameter")))?.name.inner().inner();
+            let (key, getter) = self.key(bound)?;
+            let entity = &self.persistence(bound)?.entity;
+            handler_parameters.push(format!("`{parameter}`: {key}"));
+            sap_parameters.push(format!("@{EDM}.EdmParameter(name = \"{parameter}\") `{parameter}`: _root_.{entity}"));
+            arguments.push(format!(
+                "boundKey(Option(`{parameter}`).flatMap(record => Option(record.{getter}())), \"{parameter}\")"));
+        }
+        for parameter in operation.parameters.iter().skip(usize::from(binding.is_some())) {
+            let field = parameter.name.inner().inner();
+            let ty = match &parameter.ptype {
+                OneOrCollection::One(ty) => ty.to_string(),
+                OneOrCollection::Collection(_) =>
+                    return Err(Error::other(format!("{name}/{field} must be one record to be served"))),
+            };
+            if !matches!(self.service.types.get(&QualifiedName::from(parameter.ptype.inner())),
+                Some(ServiceType::Value(Type::ComplexType(_)))) {
+                return Err(Error::other(format!("{name}/{field} must be a complex type to be served")));
+            }
+            handler_parameters.push(format!("`{field}`: _root_.{ty}"));
+            sap_parameters.push(format!("@{EDM}.EdmParameter(name = \"{field}\", typeName = \"{ty}\", isNullable = false) \
+                `{field}`: _root_.org.apache.olingo.commons.api.data.ComplexValue"));
+            arguments.push(format!("readDraft[{}](`{field}`, \"{field}\").transformInto[_root_.{ty}]", self.type_name(&ty)?));
+        }
+        let restriction = annotation(&operation.annotations, "Capabilities.OperationRestrictions")
+            .and_then(|term| term.record.as_ref())
+            .ok_or_else(|| Error::other(format!("{name} has no Capabilities.OperationRestrictions")))?;
+        let failures = declared_failures(self.service, &name, restriction)?;
+        if failures.is_empty() {
+            return Err(Error::other(format!("{name} declares no failures")));
+        }
+        let mut cases = String::new();
+        for (status, failure, _) in &failures {
+            let _ = writeln!(cases, "      case failure: _root_.{failure} => {operation_type}.describeFailure(\
+                {operation_type}.Failure.Http{status}{}(failure.transformInto[{}]))", local_name(failure), self.type_name(failure)?);
+        }
+        let refusals = failures.iter().map(|(_, failure, _)| format!("_root_.{failure}")).collect::<Vec<_>>().join(" | ");
+        let Persistence { entity, stored, conversions } = persistence;
+        let method = handler_name(&name);
+        Ok(Some(ServedAction {
+            package: entity.rsplit_once('.').map(|(package, _)| package.to_owned())
+                .ok_or_else(|| Error::other(format!("{entity} names no package")))?,
+            conversions,
+            handler: format!("  def {method}({}): _root_.zio.IO[{refusals}, _root_.{stored}]\n", handler_parameters.join(", ")),
+            action: format!("  @{EDM}.EdmAction(name = \"{name}\", isBound = {}, returnType = new {EDM}.EdmFunction.ReturnType(\
+                `type` = classOf[_root_.{entity}], isNullable = false))
+  def {method}({}): _root_.{entity} =
+    answer(handlers.{method}({}), (record: _root_.{stored}) =>
+      summon[_root_.io.scalaland.chimney.Transformer[_root_.{stored}, _root_.{entity}]].transform(record)) {{
+{cases}    }}
+", binding.is_some(), sap_parameters.join(", "), arguments.join(", ")),
+        }))
+    }
+
+    /// The handler trait and SAP action class of every action a served library holds.
+    fn served_actions(&self, library: &str) -> Result<String> {
+        let mut actions = Vec::new();
+        for resource in &self.service.resources {
+            if self.libraries.roots.get(&resource.name().to_string()).map(String::as_str) == Some(library) {
+                actions.extend(self.served_action(resource)?);
+            }
+        }
+        let Some(first) = actions.first() else {
+            return Err(Error::other(format!("{library} serves no actions")));
+        };
+        let package = &first.package;
+        if let Some(other) = actions.iter().find(|action| action.package != *package) {
+            return Err(Error::other(format!("{library} stores its records in both {package} and {}", other.package)));
+        }
+        let conversions = actions.iter().map(|action| action.conversions.as_str()).collect::<BTreeSet<_>>();
+        let imports = conversions.iter().map(|object| format!("  import _root_.{object}.given\n")).collect::<String>();
+        let handlers = actions.iter().map(|action| action.handler.as_str()).collect::<String>();
+        let methods = actions.iter().map(|action| action.action.as_str()).collect::<Vec<_>>().join("\n");
+        let trait_name = format!("{}ActionHandlers", variant_name(library));
+        let [handler_base, complex, refusal] =
+            ["ODataActionHandlers", "ODataComplex", "ODataRefusal"].map(|ty| self.runtime(ty));
+        let exception = "_root_.org.apache.olingo.server.api.ODataApplicationException";
+        Ok(format!("package {package} {{
+
+/** The business rules behind the {library} actions, in domain types. */
+@_root_.scala.annotation.experimental
+trait {trait_name} extends {handler_base} {{
+  final def handlerType: Class[? <: {handler_base}] = classOf[{trait_name}]
+{handlers}}}
+
+/** SAP's {library} actions. Each reads its parameters, runs its handler, and answers the stored record or the
+  * declared failure.
+  */
+@_root_.scala.annotation.experimental
+final class {}Actions(parameters: _root_.com.sap.olingo.jpa.metadata.api.JPARequestParameterMap)
+    extends _root_.com.sap.olingo.jpa.metadata.core.edm.mapper.extension.ODataAction {{
+  import _root_.io.scalaland.chimney.dsl.*
+{imports}
+  private val handlers = parameters.get(classOf[{trait_name}].getName).asInstanceOf[{trait_name}]
+  private val metadata =
+    parameters.get(classOf[_root_.org.apache.olingo.server.api.ServiceMetadata].getName)
+      .asInstanceOf[_root_.org.apache.olingo.server.api.ServiceMetadata]
+
+{methods}
+  private def invalid(reason: String): {exception} =
+    new {exception}(reason, 400, _root_.java.util.Locale.ROOT, \"InvalidParameters\")
+
+  private def boundKey[K](key: Option[K], parameter: String): K =
+    key.getOrElse(throw invalid(s\"The $parameter key is required\"))
+
+  private def readDraft[C](value: _root_.org.apache.olingo.commons.api.data.ComplexValue, parameter: String)
+      (using declared: {complex}[C]): C =
+    Option(value).toRight(s\"The $parameter is required\").flatMap(declared.readComplex)
+      .fold(reason => throw invalid(reason), identity)
+
+  private def answer[F <: Throwable, R, E](work: _root_.zio.IO[F, R], row: R => E)(describe: F => {refusal}): E =
+    _root_.my.groupId.codec.BlockingShell.runWrite(work) match {{
+      case Right(record) => row(record)
+      case Left(failure) =>
+        val refused = describe(failure)
+        val code = failure.getClass.getSimpleName
+        throw refused.annotationTerm.fold[{exception}](
+          new {exception}(failure.getMessage, refused.status, _root_.java.util.Locale.ROOT, code))(term =>
+          new _root_.com.sap.olingo.jpa.metadata.api.JPAOperationError(
+            failure.getMessage, refused.status, code, term, refused.value, metadata))
+    }}
+}}
+}}
+", variant_name(library)))
     }
 
     fn filter_function(&self, qualified: QualifiedName<'_>, function: &Action) -> Result<String> {
@@ -537,5 +760,92 @@ pub fn generate_libraries(service: &ODataService<'_>, libraries: &Libraries) -> 
             "package {}.{namespace} {{\n{items}}}", libraries.scala_package);
     }
     sources.insert(OPERATION_PERMISSIONS.to_owned(), generator.operation_permissions()?);
+    for library in &libraries.served_actions {
+        sources.insert(format!("{library}_actions"), generator.served_actions(library)?);
+    }
     Ok(sources)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compiler::SchemaBundle;
+    use crate::edmx::Edmx;
+
+    fn served_service(persistence: &str) -> String {
+        format!(r##"<edmx:Edmx xmlns:edmx="http://docs.oasis-open.org/odata/ns/edmx" Version="4.01">
+          <edmx:DataServices><Schema xmlns="http://docs.oasis-open.org/odata/ns/edm" Namespace="Example">
+            <EntityType Name="Task"><Key><PropertyRef Name="id"/></Key>
+              <Property Name="id" Type="Example.TaskId" Nullable="false"/>{persistence}</EntityType>
+            <TypeDefinition Name="TaskId" UnderlyingType="Edm.Int64"/>
+            <ComplexType Name="Note"><Property Name="text" Type="Edm.String"/></ComplexType>
+            <ComplexType Name="Missing"><Property Name="reason" Type="Edm.String"/></ComplexType>
+            <Action Name="Close" IsBound="true">
+              <Parameter Name="task" Type="Example.Task" Nullable="false"/>
+              <Parameter Name="note" Type="Example.Note" Nullable="false"/>
+              <ReturnType Type="Example.Task" Nullable="false"/>
+              <Annotation Term="Capabilities.OperationRestrictions"><Record>
+                <PropertyValue Property="ErrorResponses"><Collection><Record>
+                  <PropertyValue Property="StatusCode" String="404"/>
+                  <Annotation Term="Core.Links"><Collection><Record>
+                    <PropertyValue Property="rel" String="describedby"/>
+                    <PropertyValue Property="href" String="#Example.Missing"/>
+                  </Record></Collection></Annotation>
+                </Record></Collection></PropertyValue>
+              </Record></Annotation>
+            </Action>
+            <EntityContainer Name="Service"><EntitySet Name="TaskCollection" EntityType="Example.Task"/></EntityContainer>
+          </Schema></edmx:DataServices>
+        </edmx:Edmx>"##)
+    }
+
+    fn served_libraries() -> Libraries {
+        serde_json::from_value(serde_json::json!({
+            "CodeLabels": "ERP.CodeLabels", "DomainValues": "domain_values", "EnumValue": "ERP.EnumValue",
+            "LocalDateTime": "ERP.localDateTimeFormat", "OptionalCollection": "ERP.OptionalCollection",
+            "PermissionMapping": "ERP.Security.PermissionMapping", "PermissionType": "ERP.Security.ApplicationPermission",
+            "Roots": {"Close": "task", "TaskCollection": "task"}, "ScalaPackage": "erp", "ScalaRuntime": "example.odata",
+            "Sensitive": "ERP.sensitive", "ServedActions": ["task"], "Sparse": "ERP.sparse", "UnitPrice": "ERP.UsdUnitPrice",
+            "Types": {"Example.Missing": "task", "Example.Note": "task", "Example.Task": "task", "Example.TaskId": "task"},
+        })).expect("libraries fixture reads")
+    }
+
+    fn served(persistence: &str) -> Result<String> {
+        let document = Edmx::parse(&served_service(persistence)).expect("CSDL fixture parses");
+        let bundle = SchemaBundle::new(vec![document], vec![]);
+        let service = bundle.compile_odata().expect("the service compiles");
+        let libraries = served_libraries();
+        let generator = Generator { service: &service, libraries: &libraries, sessions: BTreeSet::new() };
+        generator.served_actions("task")
+    }
+
+    // [utest -> dsn~bind-record-operations~1]
+    #[test]
+    fn served_action_runs_its_handler_in_domain_types_and_answers_the_stated_entity() {
+        let source = served(r#"<Annotation Term="ERP.JpaEntity" String="example.db.TaskEntity"/>
+            <Annotation Term="ERP.StoredRecord" String="example.Task[example.Issued]"/>
+            <Annotation Term="ERP.RecordConversions" String="example.db.TaskRepository"/>"#)
+            .expect("the task actions generate");
+        for expected in [
+            "package example.db {",
+            "trait TaskActionHandlers extends _root_.example.odata.ODataActionHandlers {",
+            "  def close(`task`: Long, `note`: _root_.Example.Note): _root_.zio.IO[_root_.Example.Missing, _root_.example.Task[example.Issued]]",
+            "final class TaskActions(",
+            "  import _root_.example.db.TaskRepository.given",
+            "EdmAction(name = \"Close\", isBound = true, returnType = new _root_.com.sap.olingo.jpa.metadata.core.edm.annotation.EdmFunction.ReturnType(`type` = classOf[_root_.example.db.TaskEntity], isNullable = false))",
+            "EdmParameter(name = \"task\") `task`: _root_.example.db.TaskEntity",
+            "EdmParameter(name = \"note\", typeName = \"Example.Note\", isNullable = false) `note`: _root_.org.apache.olingo.commons.api.data.ComplexValue",
+            "handlers.close(boundKey(Option(`task`).flatMap(record => Option(record.getId())), \"task\"), readDraft[_root_.erp.Example.Note](`note`, \"note\").transformInto[_root_.Example.Note])",
+            "case failure: _root_.Example.Missing => _root_.erp.task.operations.Close.describeFailure(_root_.erp.task.operations.Close.Failure.Http404Missing(failure.transformInto[_root_.erp.Example.Missing]))",
+        ] {
+            assert!(source.contains(expected), "missing {expected} in\n{source}");
+        }
+    }
+
+    // [utest -> dsn~bind-record-operations~1]
+    #[test]
+    fn served_action_needs_the_entity_to_state_its_persistence() {
+        let failure = served("").expect_err("an entity without persistence is not served");
+        assert_eq!(failure.to_string(), "Example.Task states no ERP.JpaEntity");
+    }
 }
