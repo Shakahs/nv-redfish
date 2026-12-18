@@ -225,6 +225,8 @@ pub struct OperationImport {
     pub name: SimpleIdentifier,
     #[serde(rename = "@EntitySet")]
     pub entity_set: Option<String>,
+    #[serde(rename = "Annotation", default)]
+    pub annotations: Vec<Annotation>,
 }
 
 /// 13.3 Element edm:Singleton
