@@ -32,7 +32,10 @@ pub struct Annotation {
     /// 14.3.1 Attribute Term
     #[serde(rename = "@Term")]
     pub term: QualifiedTypeName,
-    #[serde(rename = "@String")]
+    #[serde(rename = "@Qualifier")]
+    pub qualifier: Option<String>,
+    /// CSDL string constant in attribute or child-element form.
+    #[serde(rename = "@String", alias = "String")]
     pub string: Option<String>,
     #[serde(rename = "@Bool")]
     pub bool_value: Option<bool>,
@@ -58,6 +61,8 @@ impl Annotation {
 pub struct AnnotationCollection {
     #[serde(rename = "String", default)]
     pub strings: Vec<String>,
+    #[serde(rename = "PropertyPath", default)]
+    pub property_paths: Vec<String>,
     #[serde(rename = "Record", default)]
     pub record: Vec<AnnotationRecord>,
     #[serde(rename = "EnumMember", default)]
@@ -150,7 +155,8 @@ pub struct PropertyValue {
     pub property: String,
     #[serde(rename = "@Bool")]
     pub bool_value: Option<bool>,
-    #[serde(rename = "@String")]
+    /// CSDL string constant in attribute or child-element form.
+    #[serde(rename = "@String", alias = "String")]
     pub string_value: Option<String>,
     #[serde(rename = "@Int")]
     pub int_value: Option<i64>,
@@ -244,6 +250,24 @@ impl<'de> Deserialize<'de> for EnumMemberExpression {
 mod tests {
     use super::Annotation;
     use quick_xml::de::from_str;
+
+    #[test]
+    fn string_constants_accept_attributes_and_elements() {
+        for expression in [
+            r#"<Annotation Term="Example.Term" String="Enter a name"/>"#,
+            r#"<Annotation Term="Example.Term"><String>Enter a name</String></Annotation>"#,
+        ] {
+            let annotation: Annotation = from_str(expression).expect("valid annotation");
+            assert_eq!(annotation.string.as_deref(), Some("Enter a name"));
+        }
+        for expression in [
+            r#"<PropertyValue Property="FailureMessage" String="Enter a name"/>"#,
+            r#"<PropertyValue Property="FailureMessage"><String>Enter a name</String></PropertyValue>"#,
+        ] {
+            let property: super::PropertyValue = from_str(expression).expect("valid property value");
+            assert_eq!(property.string_value.as_deref(), Some("Enter a name"));
+        }
+    }
 
     #[test]
     fn collections_hold_enum_members_and_typed_records() {

@@ -23,6 +23,9 @@ pub struct Libraries {
     #[serde(default)]
     pub filters: BTreeMap<String, String>,
     pub roots: BTreeMap<String, String>,
+    /// The libraries whose actions SAP serves through generated code.
+    #[serde(default)]
+    pub served_actions: Vec<String>,
     pub types: BTreeMap<String, String>,
     pub permission_type: String,
     /// The term whose record on the container is the service's permission catalog.
@@ -111,16 +114,28 @@ pub(crate) fn declared_permissions(restriction: &AnnotationRecord) -> Result<Vec
     Ok(alternatives)
 }
 
-/// The HTTP status and qualified type of every failure a restriction describes.
-pub(crate) fn declared_failures<'a>(owner: &str, restriction: &'a AnnotationRecord) -> Result<Vec<(&'a str, &'a str)>> {
+/// The HTTP status, qualified type, and optional instance annotation of each declared failure.
+pub(crate) fn declared_failures<'a>(service: &ODataService<'_>, owner: &str, restriction: &'a AnnotationRecord)
+    -> Result<Vec<(&'a str, &'a str, Option<&'a str>)>> {
     let mut failures = Vec::new();
     for response in records(restriction, "ErrorResponses") {
         let status = string(response, "StatusCode")?;
         let described = failures.len();
+        let payload_term = annotation(&response.annotations, "ERP.ErrorPayloadTerm")
+            .map(|term| term.string.as_deref().ok_or_else(|| Error::other(format!("{owner} has a non-string error payload term"))))
+            .transpose()?;
         let links = annotation(&response.annotations, "Core.Links").and_then(|links| links.collection.as_ref());
         for link in links.into_iter().flat_map(|links| &links.record) {
             if string(link, "rel")? == "describedby" {
-                failures.push((status, string(link, "href")?.trim_start_matches('#')));
+                let qualified = string(link, "href")?.trim_start_matches('#');
+                if let Some(payload_term) = payload_term {
+                    let declared = service.terms.iter().find(|(name, _)| name.to_string() == payload_term)
+                        .and_then(|(_, term)| term.ttype.as_ref());
+                    if !declared.is_some_and(|ty| matches!(ty, OneOrCollection::One(_)) && ty.inner().to_string() == qualified) {
+                        return Err(Error::other(format!("{owner} error annotation {payload_term} must declare {qualified}")));
+                    }
+                }
+                failures.push((status, qualified, payload_term));
             }
         }
         if failures.len() == described {
@@ -303,10 +318,14 @@ fn domain_rules(service: &ODataService<'_>) -> Result<BTreeMap<String, DomainRul
         }
     }
     for resource in &service.resources {
-        if let Resource::Function(_, op) | Resource::Action(_, op) = resource {
-            for p in &op.parameters {
-                observe(&p.ptype, p.name.inner().inner(), &p.annotations, None)?;
-            }
+        let parameters = match resource {
+            Resource::Function(_, op) | Resource::Action(_, op) => op.parameters.as_slice(),
+            // The binding is the record's key, which its entity type already constrains.
+            Resource::BoundAction(_, _, op) => op.parameters.get(1..).unwrap_or_default(),
+            Resource::Collection(_) => &[],
+        };
+        for p in parameters {
+            observe(&p.ptype, p.name.inner().inner(), &p.annotations, None)?;
         }
     }
     for (_, function) in &service.bound_functions {
@@ -335,12 +354,16 @@ impl Module<'_> {
         if qualified.starts_with("Edm.") {
             return primitive(qualified);
         }
+        self.companion_path(qualified, "")
+    }
+
+    fn companion_path(&self, qualified: &str, suffix: &str) -> Result<TokenStream> {
         let owner = self.libraries.types.get(qualified)
             .ok_or_else(|| Error::other(format!("unassigned type {qualified}")))?;
         let (namespace, local) = qualified.rsplit_once('.')
             .ok_or_else(|| Error::other(format!("unqualified type {qualified}")))?;
         let module = escaped(&to_snake(namespace));
-        let name = rust_name(local);
+        let name = if suffix.is_empty() { rust_name(local) } else { format_ident!("{}{}", rust_name(local), suffix) };
         if owner == self.library {
             Ok(quote!(crate::#module::#name))
         } else {
@@ -611,8 +634,10 @@ impl Module<'_> {
                     record
                 } else {
                     let key = format_ident!("{}Key", name);
+                    let insert = self.entity_insert_struct(service, qualified, &name)?;
                     quote! {
                         #record
+                        #insert
                         #[derive(Clone, Debug, PartialEq, ::serde::Serialize, ::serde::Deserialize)]
                         pub struct #key { #key_fields }
                         impl ::odata_protocol::KeyedEntity for #name {
@@ -654,6 +679,9 @@ impl Module<'_> {
                             checks.extend(quote!(less_or_equal = #n,));
                         }
                     }
+                    if underlying == "Edm.Double" && flag(&scalar.annotations, "ERP.FiniteEdiQuantity") {
+                        checks.extend(quote!(finite,));
+                    }
                     let (validate, construct) = if checks.is_empty() {
                         (quote!(), quote!(From))
                     } else { (quote!(validate(#checks),), quote!(TryFrom)) };
@@ -689,7 +717,20 @@ impl Module<'_> {
                 }
                 let decimal = (underlying == "Edm.Decimal")
                     .then(|| quote!(#[serde(with = "bigdecimal::serde::json_num")]));
-                quote!(#[serde(transparent)] pub struct #name(#decimal pub #value);)
+                let calendar_date = (underlying == "Edm.Date").then(|| quote! {
+                    impl ::std::fmt::Display for #name {
+                        fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+                            ::std::fmt::Display::fmt(&self.0, formatter)
+                        }
+                    }
+                    impl ::std::str::FromStr for #name {
+                        type Err = <#value as ::std::str::FromStr>::Err;
+                        fn from_str(text: &str) -> ::std::result::Result<Self, Self::Err> {
+                            text.parse::<#value>().map(Self)
+                        }
+                    }
+                });
+                quote!(#[serde(transparent)] pub struct #name(#decimal pub #value); #calendar_date)
             }
             ServiceType::Value(Type::EnumType(codes)) => {
                 let labels = self.code_labels(&codes.annotations)?;
@@ -771,6 +812,70 @@ impl Module<'_> {
         })
     }
 
+    /// The payload struct for creating a new record in an insertable entity set, generated in the entity's crate.
+    fn entity_insert_struct(&self, service: &ODataService<'_>, qualified: QualifiedName<'_>, name: &Ident) -> Result<TokenStream> {
+        let Some(restriction) = service.resources.iter().find_map(|resource| match resource {
+            Resource::Collection(set) if QualifiedName::from(&set.entity_type) == qualified =>
+                annotation(&set.annotations, "Capabilities.InsertRestrictions")
+                    .and_then(|term| term.record.as_ref())
+                    .filter(|record| record.property_value("Insertable").and_then(|value| value.bool_value) == Some(true)),
+            _ => None,
+        }) else { return Ok(TokenStream::new()) };
+        let excluded: std::collections::BTreeSet<&str> = restriction.property_value("NonInsertableProperties")
+            .and_then(|value| value.collection.as_ref())
+            .map(|collection| collection.property_paths.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        let mut fields = TokenStream::new();
+        let mut declared = service.types.get(&qualified);
+        while let Some(ServiceType::Entity(entity)) = declared {
+            for property in &entity.properties {
+                let wire = property.name.inner().inner();
+                if excluded.contains(wire.as_str()) { continue; }
+                let field = StructFieldName::new_property(&property.name);
+                match &property.attrs {
+                    PropertyAttrs::StructuralProperty(column) => {
+                        if flag(&column.annotations, "Core.Computed") { continue; }
+                        fields.extend(self.field(field, &column.ptype, column.nullable, false, &column.annotations)?);
+                    }
+                    PropertyAttrs::NavigationProperty(nav) if nav.contains_target == Some(true) => {
+                        fields.extend(self.field(field, &nav.ptype, Some(IsNullable::new(true)), true, &nav.annotations)?);
+                    }
+                    PropertyAttrs::NavigationProperty(_) => {}
+                }
+            }
+            declared = entity.base_type.as_ref().and_then(|base| service.types.get(&QualifiedName::from(base)));
+        }
+        let insert = format_ident!("{}Insert", name);
+        Ok(quote! {
+            #[derive(Clone, Debug, PartialEq, ::serde::Serialize)]
+            pub struct #insert { #fields }
+        })
+    }
+
+    /// The `InsertableEntitySet` implementation for an insertable collection, referencing the entity's generated insert type.
+    fn record_insert(&self, set: &EntitySet, name: &Ident) -> Result<TokenStream> {
+        let insertable = annotation(&set.annotations, "Capabilities.InsertRestrictions")
+            .and_then(|term| term.record.as_ref())
+            .and_then(|record| record.property_value("Insertable"))
+            .and_then(|value| value.bool_value) == Some(true);
+        if !insertable { return Ok(TokenStream::new()); }
+        let insert = self.companion_path(&set.entity_type.to_string(), "Insert")?;
+        Ok(quote!(impl ::odata_protocol::InsertableEntitySet for #name { type Insert = #insert; }))
+    }
+
+    /// Keyed deletion capability when the collection declares `Capabilities.DeleteRestrictions/Deletable = true`.
+    fn record_delete(&self, set: &EntitySet, name: &Ident) -> TokenStream {
+        let deletable = annotation(&set.annotations, "Capabilities.DeleteRestrictions")
+            .and_then(|term| term.record.as_ref())
+            .and_then(|record| record.property_value("Deletable"))
+            .and_then(|value| value.bool_value) == Some(true);
+        if deletable {
+            quote!(impl ::odata_protocol::DeletableEntitySet for #name {})
+        } else {
+            TokenStream::new()
+        }
+    }
+
     /// The columns a request may change on a stored record, when the collection accepts edits.
     fn record_update(&self, service: &ODataService<'_>, set: &EntitySet, name: &Ident) -> Result<TokenStream> {
         let Some(restriction) = annotation(&set.annotations, "Capabilities.UpdateRestrictions")
@@ -827,19 +932,23 @@ impl Module<'_> {
         })
     }
 
-    fn failures(&self, name: &Ident, restriction: &AnnotationRecord) -> Result<TokenStream> {
+    fn failures(&self, service: &ODataService<'_>, name: &Ident, restriction: &AnnotationRecord) -> Result<TokenStream> {
         let error = format_ident!("{}Error", name);
         let mut cases = TokenStream::new();
         let mut decode = TokenStream::new();
-        for (status, qualified) in declared_failures(&name.to_string(), restriction)? {
+        for (status, qualified, payload_term) in declared_failures(service, &name.to_string(), restriction)? {
             let ty = self.type_path(qualified)?;
             let local = qualified.rsplit('.').next().unwrap_or(qualified);
             let case = format_ident!("Http{}{}", status, rust_name(local));
             cases.extend(quote!(#case(#ty),));
             let number = status.parse::<u16>().map_err(Error::other)?;
+            let payload = payload_term.map(|term| {
+                let name = format!("@{term}");
+                quote!(error.get(#name)?.clone())
+            }).unwrap_or_else(|| quote!(error.clone()));
             decode.extend(quote! {
                 (#number, #qualified | #local) =>
-                    ::serde_json::from_value(error.clone()).ok().map(Self::#case),
+                    ::serde_json::from_value(#payload).ok().map(Self::#case),
             });
         }
         Ok(quote! {
@@ -927,6 +1036,26 @@ impl Module<'_> {
                 };
                 (&operation.annotations, "Capabilities.OperationRestrictions", result)
             }
+            // A record binding carries the record's key, which addresses it. A collection binding carries nothing.
+            Resource::BoundAction(_, _, operation) => {
+                let (binding, parameters) = operation.parameters.split_first()
+                    .ok_or_else(|| Error::other(format!("{wire} has no binding parameter")))?;
+                if let OneOrCollection::One(entity) = &binding.ptype {
+                    let field = StructFieldName::new_parameter(&binding.name);
+                    let wire_name = field.rename();
+                    let entity = self.type_path(&entity.to_string())?;
+                    fields.extend(quote!(#[serde(rename = #wire_name)] pub #field: <#entity as ::odata_protocol::KeyedEntity>::Key,));
+                }
+                for parameter in parameters {
+                    fields.extend(self.field(StructFieldName::new_parameter(&parameter.name),
+                        &parameter.ptype, parameter.nullable, false, &parameter.annotations)?);
+                }
+                let result = match &operation.return_type {
+                    Some(result) => self.field_type(&result.rtype, result.nullable, false, &[])?.0,
+                    None => quote!(()),
+                };
+                (&operation.annotations, "Capabilities.OperationRestrictions", result)
+            }
         };
         let item = match resource {
             Resource::Collection(set) => Some(&set.entity_type),
@@ -938,13 +1067,15 @@ impl Module<'_> {
                 },
                 OneOrCollection::One(_) => None,
             }),
-            Resource::Action(..) => None,
+            Resource::Action(..) | Resource::BoundAction(..) => None,
         };
         let collection = if let Some(item) = item {
             let row = self.type_path(&item.to_string())?;
             let entity_set = if let Resource::Collection(set) = resource {
+                let insert = self.record_insert(set, &name)?;
                 let update = self.record_update(service, set, &name)?;
-                quote!(impl ::odata_protocol::EntitySet for #name {} #update)
+                let delete = self.record_delete(set, &name);
+                quote!(impl ::odata_protocol::EntitySet for #name {} #insert #update #delete)
             } else { TokenStream::new() };
             quote! {
                 impl ::odata_protocol::CollectionOperation for #name { type Row = #row; }
@@ -962,10 +1093,23 @@ impl Module<'_> {
                 });
                 quote!(Function(&[#(#params),*]))
             }
+            Resource::BoundAction(set, qualified, operation) => {
+                let collection = set.name.to_string();
+                let action = qualified.to_string();
+                let binding = match operation.parameters.first().map(|binding| (binding, &binding.ptype)) {
+                    Some((binding, OneOrCollection::One(entity))) => {
+                        let field = StructFieldName::new_parameter(&binding.name).rename();
+                        let entity = self.type_path(&entity.to_string())?;
+                        quote!(Some((#field, <#entity as ::odata_protocol::KeyedEntity>::KEY_PROPERTIES)))
+                    }
+                    _ => quote!(None),
+                };
+                quote!(BoundAction(::odata_protocol::BoundAction { collection: #collection, action: #action, binding: #binding }))
+            }
         };
         let shape = match resource {
             Resource::Collection(_) => quote!(Value),
-            Resource::Action(_, op) | Resource::Function(_, op) => match &op.return_type {
+            Resource::Action(_, op) | Resource::Function(_, op) | Resource::BoundAction(_, _, op) => match &op.return_type {
                 None => quote!(Empty),
                 Some(ret) if matches!(&ret.rtype, OneOrCollection::One(_)) &&
                     matches!(service.types.get(&QualifiedName::from(ret.rtype.inner())),
@@ -974,27 +1118,16 @@ impl Module<'_> {
             }
         };
         let error = format_ident!("{}Error", name);
-        let method = if matches!(resource, Resource::Action(..)) { "POST" } else { "GET" };
-        let resource_path = match resource {
-            Resource::Action(import, _) => annotation(&import.annotations, "Core.ResourcePath")
-                .map(|value| {
-                    let path = value.string.as_deref().ok_or_else(|| Error::other(format!("{wire} has a non-string Core.ResourcePath")))?;
-                    for part in path.split('/') {
-                        if part.is_empty() || part == "." || part == ".." || part.contains(['{', '}']) {
-                            return Err(Error::other(format!("{wire} has an invalid Core.ResourcePath")));
-                        }
-                    }
-                    Ok(quote!(Some(#path)))
-                }).transpose()?.unwrap_or_else(|| quote!(None)),
-            _ => quote!(None),
-        };
+        let method = if matches!(resource, Resource::Action(..) | Resource::BoundAction(..)) { "POST" } else { "GET" };
+        let resource_path = service.resource_paths.get(resource.name().inner())
+            .map(|path| quote!(Some(#path))).unwrap_or_else(|| quote!(None));
         let restriction = annotation(annotations, term).and_then(|a| a.record.as_ref())
             .ok_or_else(|| Error::other(format!("{wire} has no {term}")))?;
         let permissions = self.permissions(restriction, &format_ident!("PERMISSIONS"))?;
         let by_key = restriction.property_value("ReadByKeyRestrictions").and_then(|p| p.record.as_ref())
             .filter(|key| key.property_value("Permissions").is_some())
             .map(|key| self.permissions(key, &format_ident!("KEY_PERMISSIONS"))).transpose()?;
-        let failures = self.failures(&name, restriction)?;
+        let failures = self.failures(service, &name, restriction)?;
         Ok(quote! {
             #[derive(::serde::Serialize, ::serde::Deserialize)]
             pub struct #name { #fields }
@@ -1061,4 +1194,49 @@ pub fn generate_libraries(
         }
     }
     Ok(sources)
+}
+
+#[cfg(test)]
+mod failure_tests {
+    use super::*;
+    use crate::compiler::SchemaBundle;
+    use crate::edmx::Edmx;
+
+    #[test]
+    fn typed_error_annotation_must_match_the_declared_failure_type() {
+        let csdl = r##"<edmx:Edmx xmlns:edmx="http://docs.oasis-open.org/odata/ns/edmx" Version="4.01">
+          <edmx:DataServices><Schema xmlns="http://docs.oasis-open.org/odata/ns/edm" Namespace="ERP">
+            <Term Name="ErrorPayloadTerm" Type="Edm.String"/>
+            <Term Name="RefusalPayload" Type="ERP.Refusal"/>
+            <Term Name="WrongPayload" Type="Edm.String"/>
+            <ComplexType Name="Refusal"><Property Name="reason" Type="Edm.String" Nullable="false"/></ComplexType>
+            <Action Name="Submit"><Annotation Term="Capabilities.OperationRestrictions"><Record>
+              <PropertyValue Property="ErrorResponses"><Collection><Record>
+                <PropertyValue Property="StatusCode" String="409"/>
+                <Annotation Term="ERP.ErrorPayloadTerm" String="ERP.RefusalPayload"/>
+                <Annotation Term="Core.Links"><Collection><Record>
+                  <PropertyValue Property="rel" String="describedby"/>
+                  <PropertyValue Property="href" String="#ERP.Refusal"/>
+                </Record></Collection></Annotation>
+              </Record></Collection></PropertyValue>
+            </Record></Annotation></Action>
+            <EntityContainer Name="Service"><ActionImport Name="Submit" Action="ERP.Submit"/></EntityContainer>
+          </Schema></edmx:DataServices></edmx:Edmx>"##;
+        let document = Edmx::parse(csdl).expect("CSDL parses");
+        let bundle = SchemaBundle::new(vec![document], vec![]);
+        let service = bundle.compile_odata().expect("service compiles");
+        let Resource::Action(_, action) = &service.resources[0] else { panic!("expected an action") };
+        let restriction = annotation(&action.annotations, "Capabilities.OperationRestrictions")
+            .and_then(|term| term.record.as_ref()).expect("declared restrictions");
+        assert_eq!(declared_failures(&service, "Submit", restriction).unwrap(),
+          vec![("409", "ERP.Refusal", Some("ERP.RefusalPayload"))]);
+        let invalid = Edmx::parse(&csdl.replace("String=\"ERP.RefusalPayload\"", "String=\"ERP.WrongPayload\""))
+            .expect("invalid contract has valid XML");
+        let invalid_bundle = SchemaBundle::new(vec![invalid], vec![]);
+        let invalid_service = invalid_bundle.compile_odata().expect("invalid annotation resolves");
+        let Resource::Action(_, action) = &invalid_service.resources[0] else { panic!("expected an action") };
+        let restriction = annotation(&action.annotations, "Capabilities.OperationRestrictions")
+            .and_then(|term| term.record.as_ref()).expect("declared restrictions");
+        assert!(declared_failures(&invalid_service, "Submit", restriction).is_err());
+    }
 }

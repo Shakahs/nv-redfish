@@ -39,6 +39,8 @@ pub struct DeSchema {
     /// 5.1.1 Attribute Namespace
     #[serde(rename = "@Namespace")]
     pub namespace: Namespace,
+    #[serde(rename = "@Alias")]
+    pub alias: Option<String>,
     /// Children of schema.
     #[serde(rename = "$value", default)]
     pub items: Vec<DeSchemaItem>,
@@ -64,6 +66,8 @@ pub enum DeSchemaItem {
 pub struct Annotations {
     #[serde(rename = "@Target")]
     pub target: String,
+    #[serde(rename = "@Qualifier")]
+    pub qualifier: Option<String>,
     #[serde(rename = "Annotation", default)]
     pub annotations: Vec<Annotation>,
 }
@@ -79,6 +83,7 @@ pub enum Type {
 #[derive(Debug)]
 pub struct Schema {
     pub namespace: Namespace,
+    pub alias: Option<String>,
     pub entity_types: HashMap<SimpleIdentifier, EntityType>,
     pub types: HashMap<SimpleIdentifier, Type>,
     pub terms: HashMap<SimpleIdentifier, Term>,
@@ -171,6 +176,7 @@ impl DeSchema {
 
         Ok(Schema {
             namespace,
+            alias: self.alias,
             entity_types,
             types,
             terms,
