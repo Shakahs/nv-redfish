@@ -14,9 +14,6 @@ load(
     "rust_library",
 )
 
-# buildifier: disable=bzl-visibility
-load("@rules_rust//crate_universe/private:selects.bzl", "selects")
-
 package(default_visibility = ["//visibility:public"])
 
 cargo_toml_env_vars(
