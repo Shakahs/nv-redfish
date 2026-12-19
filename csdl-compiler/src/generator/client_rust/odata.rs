@@ -716,7 +716,8 @@ impl Module<'_> {
                     });
                 }
                 let decimal = (underlying == "Edm.Decimal")
-                    .then(|| quote!(#[serde(with = "bigdecimal::serde::json_num")]));
+                    .then(|| quote!(#[serde(serialize_with = "bigdecimal::serde::json_num::serialize",
+                        deserialize_with = "::odata_protocol::read_decimal")]));
                 let calendar_date = (underlying == "Edm.Date").then(|| quote! {
                     impl ::std::fmt::Display for #name {
                         fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
