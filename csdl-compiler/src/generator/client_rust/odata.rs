@@ -11,7 +11,9 @@ use crate::{IsNullable, OneOrCollection};
 use proc_macro2::{Ident, TokenStream};
 use quote::{format_ident, quote};
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use crate::generator::server_scala::refuse_inheritance;
+use super::predicates::{RecordPredicates, required_filters};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Error, Result};
 
 /// Build-system placement and application vocabulary names.
@@ -23,9 +25,9 @@ pub struct Libraries {
     #[serde(default)]
     pub filters: BTreeMap<String, String>,
     pub roots: BTreeMap<String, String>,
-    /// The libraries whose actions SAP serves through generated code.
+    /// The libraries whose operations SAP serves through generated code, each with the package SAP scans for them.
     #[serde(default)]
-    pub served_actions: Vec<String>,
+    pub served_actions: BTreeMap<String, String>,
     pub types: BTreeMap<String, String>,
     pub permission_type: String,
     /// The term whose record on the container is the service's permission catalog.
@@ -40,6 +42,8 @@ pub struct Libraries {
     /// The library that states what a domain type holds and how it presents.
     pub domain_values: String,
     pub sensitive: String,
+    /// The term marking an enumeration whose source may add values the contract does not name yet.
+    pub open_enum: String,
     pub unit_price: String,
 }
 
@@ -68,8 +72,7 @@ pub(crate) fn flag(annotations: &[Annotation], term: &str) -> bool {
 }
 
 fn rust_name(name: &str) -> Ident {
-    // Derived types and their payloads can differ by an underscore.
-    escaped(&to_camel(name.replace('_', "Branch")))
+    escaped(&to_camel(name))
 }
 
 fn primitive(name: &str) -> Result<TokenStream> {
@@ -146,7 +149,7 @@ pub(crate) fn declared_failures<'a>(service: &ODataService<'_>, owner: &str, res
 }
 
 /// One of the values a domain type can hold.
-struct ListedValue {
+pub(super) struct ListedValue {
     /// The name the generated variant takes.
     member: String,
     /// The text a request or response carries.
@@ -156,7 +159,7 @@ struct ListedValue {
 }
 
 /// The values a text type definition allows, each with the name and description the contract gives it.
-fn allowed_values(scalar: &TypeDefinition) -> Result<Vec<ListedValue>> {
+pub(super) fn allowed_values(scalar: &TypeDefinition) -> Result<Vec<ListedValue>> {
     let values = annotation(&scalar.annotations, "Validation.AllowedValues").and_then(|term| term.collection.as_ref());
     values.into_iter().flat_map(|values| &values.record).map(|value| {
         let code = string(value, "Value")?.to_owned();
@@ -405,7 +408,7 @@ impl Module<'_> {
         Ok(quote!(#[serde(rename = #wire_name)] #omit #binary pub #name: #field,))
     }
 
-    fn record(&self, service: &ODataService<'_>, name: &Ident, properties: &[(QualifiedName<'_>, &Property)]) -> Result<TokenStream> {
+    fn record(&self, service: &ODataService<'_>, qualified: QualifiedName<'_>, name: &Ident, properties: &[(QualifiedName<'_>, &Property)]) -> Result<TokenStream> {
         let fields = properties.iter().map(|(_, property)| {
             let field = StructFieldName::new_property(&property.name);
             match &property.attrs {
@@ -415,6 +418,8 @@ impl Module<'_> {
                     self.field(field, &p.ptype, p.nullable, true, &p.annotations),
             }
         }).collect::<Result<Vec<_>>>()?;
+        let types = properties.iter().map(|(declaring, _)| *declaring).chain([qualified]).collect();
+        let allowed = RecordPredicates::read(service, &types)?;
         let projection = format_ident!("{}Projection", name);
         let mut projected_fields = TokenStream::new();
         let mut visitors = TokenStream::new();
@@ -436,7 +441,7 @@ impl Module<'_> {
             let value = self.type_path(&ty.inner().to_string())?;
             let record_type = match service.types.get(&QualifiedName::from(ty.inner())) {
                 Some(ServiceType::Entity(_)) => true,
-                Some(ServiceType::Value(Type::ComplexType(complex))) => !complex.is_abstract.into_inner(),
+                Some(ServiceType::Value(Type::ComplexType(_))) => true,
                 _ => false,
             };
             let projected = if record_type {
@@ -450,10 +455,15 @@ impl Module<'_> {
                 OneOrCollection::One(_) => (value, projected),
             };
             let field = StructFieldName::new_property(&property.name);
-            let required = match &property.attrs {
+            let is_required = match &property.attrs {
                 PropertyAttrs::StructuralProperty(p) => p.nullable.is_some_and(|v| !v.into_inner()),
                 PropertyAttrs::NavigationProperty(p) => p.nullable.is_some_and(|v| !v.into_inner()),
-            }.then(|| quote!(#[serde(deserialize_with = "::odata_protocol::read_required_field")]));
+            };
+            let required = is_required.then(|| quote!(#[serde(deserialize_with = "::odata_protocol::read_required_field")]));
+            let predicates = if matches!(property.attrs, PropertyAttrs::StructuralProperty(_)) {
+                allowed.of_property(service, wire, ty, is_required, &self.libraries.local_date_time)?.marker()
+            } else { None };
+            let selector = if predicates.is_some() { quote!(#name::#constant.property) } else { quote!(#name::#constant) };
             projected_fields.extend(quote! {
                 #required
                 #[serde(default, rename = #wire)]
@@ -463,7 +473,7 @@ impl Module<'_> {
                 let visit = format_ident!("visit_{}", to_snake(wire));
                 visitors.extend(quote! {
                     pub const #constant: ::odata_protocol::ProjectedProperty<#name, #value, #groupable, #aggregatable> =
-                        ::odata_protocol::ProjectedProperty::new(&#name::#constant, |row| &row.#field);
+                        ::odata_protocol::ProjectedProperty::new(&#selector, |row| &row.#field);
 
                     pub fn #visit<V: ::odata_protocol::DomainValueVisitor<#value>>(
                         &self, visitor: &V,
@@ -491,9 +501,13 @@ impl Module<'_> {
                     rules.extend(quote!(.with_required_message(#message)));
                 }
             }
-            Ok(quote! {
-                pub const #constant: ::odata_protocol::#marker<Self, #value, #groupable, #aggregatable> =
-                    ::odata_protocol::#marker::new(#wire, #literal) #rules;
+            let property = quote!(::odata_protocol::#marker::new(#wire, #literal) #rules);
+            Ok(match predicates {
+                Some(predicates) => quote! {
+                    pub const #constant: ::odata_protocol::FilterableProperty<Self, #value, #groupable, #aggregatable, #predicates> =
+                        ::odata_protocol::FilterableProperty::new(#property);
+                },
+                None => quote!(pub const #constant: ::odata_protocol::#marker<Self, #value, #groupable, #aggregatable> = #property;),
             })
         }).collect::<Result<Vec<_>>>()?;
         Ok(quote! {
@@ -593,7 +607,7 @@ impl Module<'_> {
                     properties.extend(inherited.properties.iter().map(|p| (QualifiedName::from(base), p)));
                     parent = inherited.base_type.as_ref();
                 }
-                let record = self.record(service, &name, &properties)?;
+                let record = self.record(service, qualified, &name, &properties)?;
                 let mut key_fields = TokenStream::new();
                 let mut key_properties = TokenStream::new();
                 if let Some(key) = key {
@@ -635,9 +649,11 @@ impl Module<'_> {
                 } else {
                     let key = format_ident!("{}Key", name);
                     let insert = self.entity_insert_struct(service, qualified, &name)?;
+                    let update = self.entity_update_struct(service, qualified, &name)?;
                     quote! {
                         #record
                         #insert
+                        #update
                         #[derive(Clone, Debug, PartialEq, ::serde::Serialize, ::serde::Deserialize)]
                         pub struct #key { #key_fields }
                         impl ::odata_protocol::KeyedEntity for #name {
@@ -695,14 +711,16 @@ impl Module<'_> {
                     let mut presentation = TokenStream::new();
                     if !labels.is_empty() {
                         let cases = labels.iter().map(|(code, label)| {
+                            if underlying == "Edm.String" { return Ok(quote!(#code => Some(#label),)); }
                             let number = code.parse::<i64>().map_err(Error::other)?;
                             let number = proc_macro2::Literal::i64_unsuffixed(number);
                             Ok(quote!(#number => Some(#label),))
                         }).collect::<Result<Vec<_>>>()?;
+                        let code = if underlying == "Edm.String" { quote!(AsRef::<str>::as_ref(self)) } else { quote!(*self.as_ref()) };
                         presentation.extend(quote! {
                             impl #name {
                                 pub fn label(&self) -> Option<&'static str> {
-                                    match *self.as_ref() { #(#cases)* _ => None }
+                                    match #code { #(#cases)* _ => None }
                                 }
                             }
                         });
@@ -746,31 +764,10 @@ impl Module<'_> {
                 }).collect::<Result<Vec<_>>>()?;
                 Self::value_list(&name, &values)?
             }
-            ServiceType::Value(Type::ComplexType(record)) if record.is_abstract.into_inner() => {
-                let (cases, casts): (Vec<_>, Vec<_>) = service.types.iter().filter_map(|(child, declaration)| {
-                    let ServiceType::Value(Type::ComplexType(derived)) = declaration else { return None };
-                    if QualifiedName::from(derived.base_type.as_ref()?) != qualified { return None; }
-                    let wire = format!("#{child}");
-                    let alias = child.to_string();
-                    let local: &str = child.name.as_ref();
-                    let case = rust_name(local);
-                    // A path reaches a derived type's own properties through a cast segment, the type's qualified name.
-                    let distinct = local.strip_prefix(qualified.name.as_ref() as &str).map_or(local, |rest| rest.trim_start_matches('_'));
-                    let constant = format_ident!("{}", to_snake(distinct).to_ascii_uppercase());
-                    Some((
-                        quote!(#[serde(rename = #wire, alias = #alias)] #case(Box<#case>),),
-                        quote! {
-                            pub const #constant: ::odata_protocol::Property<Self, #case, false, false> =
-                                ::odata_protocol::Property::new(#alias, ::odata_protocol::Literal::Json);
-                        },
-                    ))
-                }).unzip();
-                quote! {
-                    #[serde(tag = "@odata.type")] pub enum #name { #(#cases)* }
-                    impl #name { #(#casts)* }
-                }
+            ServiceType::Value(Type::ComplexType(record)) => {
+                refuse_inheritance(&qualified.to_string(), record)?;
+                self.record(service, qualified, &name, &record.properties.iter().map(|p| (qualified, p)).collect::<Vec<_>>())?
             }
-            ServiceType::Value(Type::ComplexType(record)) => self.record(service, &name, &record.properties.iter().map(|p| (qualified, p)).collect::<Vec<_>>())?,
         };
         Ok(quote!(#[derive(Clone, Debug, PartialEq, ::serde::Serialize, ::serde::Deserialize)] #definition #domain_value))
     }
@@ -783,7 +780,7 @@ impl Module<'_> {
         let mut keys = TokenStream::new();
         let mut parsing = TokenStream::new();
         let mut descriptions = TokenStream::new();
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = BTreeSet::new();
         for ListedValue { member, wire, code, label } in values {
             if !seen.insert(code) {
                 return Err(Error::other(format!("Duplicate code {code} on {name}")));
@@ -822,7 +819,7 @@ impl Module<'_> {
                     .filter(|record| record.property_value("Insertable").and_then(|value| value.bool_value) == Some(true)),
             _ => None,
         }) else { return Ok(TokenStream::new()) };
-        let excluded: std::collections::BTreeSet<&str> = restriction.property_value("NonInsertableProperties")
+        let excluded: BTreeSet<&str> = restriction.property_value("NonInsertableProperties")
             .and_then(|value| value.collection.as_ref())
             .map(|collection| collection.property_paths.iter().map(String::as_str).collect())
             .unwrap_or_default();
@@ -877,20 +874,34 @@ impl Module<'_> {
         }
     }
 
-    /// The columns a request may change on a stored record, when the collection accepts edits.
-    fn record_update(&self, service: &ODataService<'_>, set: &EntitySet, name: &Ident) -> Result<TokenStream> {
-        let Some(restriction) = annotation(&set.annotations, "Capabilities.UpdateRestrictions")
+    /// The declared restriction of a collection that accepts edits.
+    fn edits(set: &EntitySet) -> Option<&AnnotationRecord> {
+        annotation(&set.annotations, "Capabilities.UpdateRestrictions")
             .and_then(|term| term.record.as_ref())
             .filter(|record| record.property_value("Updatable").and_then(|value| value.bool_value) == Some(true))
-        else { return Ok(TokenStream::new()) };
-        let mut columns = std::collections::BTreeSet::new();
+    }
+
+    /// The `EditableEntitySet` implementation for an editable collection, referencing the entity's generated update type.
+    fn record_update(&self, set: &EntitySet, name: &Ident) -> Result<TokenStream> {
+        if Self::edits(set).is_none() { return Ok(TokenStream::new()); }
+        let update = self.companion_path(&set.entity_type.to_string(), "Update")?;
+        Ok(quote!(impl ::odata_protocol::EditableEntitySet for #name { type Update = #update; }))
+    }
+
+    /// The columns a request may change on a stored record of an editable collection, generated in the entity's crate.
+    fn entity_update_struct(&self, service: &ODataService<'_>, qualified: QualifiedName<'_>, name: &Ident) -> Result<TokenStream> {
+        let Some(restriction) = service.resources.iter().find_map(|resource| match resource {
+            Resource::Collection(set) if QualifiedName::from(&set.entity_type) == qualified => Self::edits(set),
+            _ => None,
+        }) else { return Ok(TokenStream::new()) };
+        let mut columns = BTreeSet::new();
         for (_, scopes) in declared_permissions(restriction)? {
             for (_, properties) in scopes {
                 columns.extend(properties.into_iter().flat_map(|properties| properties.split(',')));
             }
         }
         let mut fields = TokenStream::new();
-        let mut declared = service.types.get(&QualifiedName::from(&set.entity_type));
+        let mut declared = service.types.get(&qualified);
         while let Some(ServiceType::Entity(entity)) = declared {
             for property in &entity.properties {
                 let PropertyAttrs::StructuralProperty(column) = &property.attrs else { continue };
@@ -906,14 +917,12 @@ impl Module<'_> {
             declared = entity.base_type.as_ref().and_then(|base| service.types.get(&QualifiedName::from(base)));
         }
         if let Some(column) = columns.first() {
-            return Err(Error::other(format!("{name} can edit {column}, which {} does not declare", set.entity_type)));
+            return Err(Error::other(format!("{name} can edit {column}, which {qualified} does not declare")));
         }
-        let entity = rust_name(QualifiedName::from(&set.entity_type).name.as_ref());
-        let update = format_ident!("{}Update", entity);
+        let update = format_ident!("{}Update", name);
         Ok(quote! {
             #[derive(Clone, Debug, Default, PartialEq, ::serde::Serialize)]
             pub struct #update { #fields }
-            impl ::odata_protocol::EditableEntitySet for #name { type Update = #update; }
         })
     }
 
@@ -1063,7 +1072,7 @@ impl Module<'_> {
             Resource::Function(_, op) => op.return_type.as_ref().and_then(|ret| match &ret.rtype {
                 OneOrCollection::Collection(item) => match service.types.get(&QualifiedName::from(item)) {
                     Some(ServiceType::Entity(_)) => Some(item),
-                    Some(ServiceType::Value(Type::ComplexType(t))) if !t.is_abstract.into_inner() => Some(item),
+                    Some(ServiceType::Value(Type::ComplexType(_))) => Some(item),
                     _ => None,
                 },
                 OneOrCollection::One(_) => None,
@@ -1072,14 +1081,20 @@ impl Module<'_> {
         };
         let collection = if let Some(item) = item {
             let row = self.type_path(&item.to_string())?;
+            let mut filters = TokenStream::new();
             let entity_set = if let Resource::Collection(set) = resource {
                 let insert = self.record_insert(set, &name)?;
-                let update = self.record_update(service, set, &name)?;
+                let update = self.record_update(set, &name)?;
                 let delete = self.record_delete(set, &name);
+                let (requires_filter, required) = required_filters(service, set);
+                filters = quote! {
+                    const REQUIRES_FILTER: bool = #requires_filter;
+                    const REQUIRED_FILTERS: &'static [&'static str] = &[#(#required),*];
+                };
                 quote!(impl ::odata_protocol::EntitySet for #name {} #insert #update #delete)
             } else { TokenStream::new() };
             quote! {
-                impl ::odata_protocol::CollectionOperation for #name { type Row = #row; }
+                impl ::odata_protocol::CollectionOperation for #name { type Row = #row; #filters }
                 #entity_set
             }
         } else { TokenStream::new() };
@@ -1120,8 +1135,6 @@ impl Module<'_> {
         };
         let error = format_ident!("{}Error", name);
         let method = if matches!(resource, Resource::Action(..) | Resource::BoundAction(..)) { "POST" } else { "GET" };
-        let resource_path = service.resource_paths.get(resource.name().inner())
-            .map(|path| quote!(Some(#path))).unwrap_or_else(|| quote!(None));
         let restriction = annotation(annotations, term).and_then(|a| a.record.as_ref())
             .ok_or_else(|| Error::other(format!("{wire} has no {term}")))?;
         let permissions = self.permissions(restriction, &format_ident!("PERMISSIONS"))?;
@@ -1146,7 +1159,6 @@ impl Module<'_> {
                 type Error = #error;
                 const NAME: &'static str = #wire;
                 const RESOURCE: ::odata_protocol::Resource = ::odata_protocol::Resource::#kind;
-                const RESOURCE_PATH: Option<&'static str> = #resource_path;
                 const RESPONSE: ::odata_protocol::ResponseShape = ::odata_protocol::ResponseShape::#shape;
                 fn decode_error(status: u16, code: &str, error: &::serde_json::Value) -> Option<Self::Error> {
                     #error::decode(status, code, error)

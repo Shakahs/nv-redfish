@@ -70,6 +70,8 @@
 //! - [Redfish Specification DSP0266](https://redfish.dmtf.org/schemas/DSP0266_1.15.0.html)
 //! - [OData Version 4.0 Protocol](http://docs.oasis-open.org/odata/odata/v4.0/os/part2-url-conventions/odata-v4.0-os-part2-url-conventions.html)
 
+use std::collections::BTreeSet;
+
 /// Builder for Redfish `$expand` query parameters according to DSP0266 specification.
 ///
 /// The `$expand` query parameter allows clients to request that the server expand
@@ -362,6 +364,11 @@ pub enum FilterLiteral {
     Integer(i64),
     /// Boolean literal value
     Boolean(bool),
+    /// The absence of a value
+    Null,
+    /// A value already written as a URL literal, such as a date, an exact
+    /// decimal or an enumeration member
+    Encoded(String),
 }
 
 impl FilterLiteral {
@@ -371,6 +378,8 @@ impl FilterLiteral {
             Self::Number(n) => n.to_string(),
             Self::Integer(i) => i.to_string(),
             Self::Boolean(b) => b.to_string(),
+            Self::Null => "null".to_owned(),
+            Self::Encoded(literal) => literal.clone(),
         }
     }
 }
@@ -417,6 +426,33 @@ impl ToFilterLiteral for bool {
     }
 }
 
+impl ToFilterLiteral for FilterLiteral {
+    fn to_filter_literal(self) -> FilterLiteral {
+        self
+    }
+}
+
+/// The text functions a filter can apply to a property
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextFunction {
+    /// The property contains the value
+    Contains,
+    /// The property starts with the value
+    StartsWith,
+    /// The property ends with the value
+    EndsWith,
+}
+
+impl TextFunction {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Contains => "contains",
+            Self::StartsWith => "startswith",
+            Self::EndsWith => "endswith",
+        }
+    }
+}
+
 /// Filter expression component
 #[derive(Debug, Clone)]
 enum FilterExpr {
@@ -424,6 +460,26 @@ enum FilterExpr {
         property: String,
         operator: &'static str,
         value: FilterLiteral,
+    },
+    /// A text function on the property and a text value.
+    TextMatch {
+        property: String,
+        function: TextFunction,
+        value: String,
+        ignore_case: bool,
+    },
+    /// `any` or `all` over the members of a collection the resource holds.
+    /// The condition's paths already start at `variable`.
+    Lambda {
+        property: String,
+        operator: &'static str,
+        condition: Option<(String, Box<Self>)>,
+    },
+    /// A Boolean function bound to the resource at `property`, or to the
+    /// filtered resource itself.
+    Call {
+        property: Option<String>,
+        call: String,
     },
     And(Box<Self>, Box<Self>),
     Or(Box<Self>, Box<Self>),
@@ -442,6 +498,37 @@ impl FilterExpr {
                 value,
             } => {
                 format!("{} {} {}", property, operator, value.to_odata_string())
+            }
+            Self::TextMatch {
+                property,
+                function,
+                value,
+                ignore_case,
+            } => {
+                let function = function.name();
+                if *ignore_case {
+                    let value = FilterLiteral::String(value.to_lowercase()).to_odata_string();
+                    format!("{function}(tolower({property}),{value})")
+                } else {
+                    let value = FilterLiteral::String(value.clone()).to_odata_string();
+                    format!("{function}({property},{value})")
+                }
+            }
+            Self::Lambda {
+                property,
+                operator,
+                condition,
+            } => condition.as_ref().map_or_else(
+                || format!("{property}/{operator}()"),
+                |(variable, condition)| {
+                    format!(
+                        "{property}/{operator}({variable}:{})",
+                        condition.to_odata_string()
+                    )
+                },
+            ),
+            Self::Call { property, call } => {
+                format!("{}/{call}", property.as_deref().unwrap_or("$it"))
             }
             Self::And(left, right) => {
                 format!("{} and {}", left.to_and_operand(), right.to_and_operand())
@@ -466,6 +553,87 @@ impl FilterExpr {
         match self {
             Self::Or(..) => format!("({})", self.to_odata_string()),
             _ => self.to_odata_string(),
+        }
+    }
+
+    /// The same condition with every path starting at `prefix`.
+    fn under(self, prefix: &str) -> Self {
+        let extend = |path: String| format!("{prefix}/{path}");
+        match self {
+            Self::Comparison {
+                property,
+                operator,
+                value,
+            } => Self::Comparison {
+                property: extend(property),
+                operator,
+                value,
+            },
+            Self::TextMatch {
+                property,
+                function,
+                value,
+                ignore_case,
+            } => Self::TextMatch {
+                property: extend(property),
+                function,
+                value,
+                ignore_case,
+            },
+            // The condition starts at its own variable, not at this resource.
+            Self::Lambda {
+                property,
+                operator,
+                condition,
+            } => Self::Lambda {
+                property: extend(property),
+                operator,
+                condition,
+            },
+            Self::Call { property, call } => Self::Call {
+                property: Some(property.map_or_else(|| prefix.to_owned(), extend)),
+                call,
+            },
+            Self::And(left, right) => {
+                Self::And(Box::new(left.under(prefix)), Box::new(right.under(prefix)))
+            }
+            Self::Or(left, right) => {
+                Self::Or(Box::new(left.under(prefix)), Box::new(right.under(prefix)))
+            }
+            Self::Not(expr) => Self::Not(Box::new(expr.under(prefix))),
+            Self::Group(expr) => Self::Group(Box::new(expr.under(prefix))),
+        }
+    }
+
+    /// How many lambdas nest inside this expression.
+    fn lambda_depth(&self) -> usize {
+        match self {
+            Self::Comparison { .. } | Self::TextMatch { .. } | Self::Call { .. } => 0,
+            Self::Lambda { condition, .. } => {
+                1 + condition
+                    .as_ref()
+                    .map_or(0, |(_, condition)| condition.lambda_depth())
+            }
+            Self::And(left, right) | Self::Or(left, right) => {
+                left.lambda_depth().max(right.lambda_depth())
+            }
+            Self::Not(expr) | Self::Group(expr) => expr.lambda_depth(),
+        }
+    }
+
+    fn collect_properties<'a>(&'a self, properties: &mut BTreeSet<&'a str>) {
+        match self {
+            Self::Comparison { property, .. }
+            | Self::TextMatch { property, .. }
+            | Self::Lambda { property, .. } => {
+                properties.insert(property);
+            }
+            Self::Call { property, .. } => properties.extend(property.as_deref()),
+            Self::And(left, right) | Self::Or(left, right) => {
+                left.collect_properties(properties);
+                right.collect_properties(properties);
+            }
+            Self::Not(expr) | Self::Group(expr) => expr.collect_properties(properties),
         }
     }
 }
@@ -742,6 +910,108 @@ impl FilterQuery {
     pub fn expression(&self) -> Option<String> {
         self.expr.as_ref().map(FilterExpr::to_odata_string)
     }
+
+    fn from_expr(expr: FilterExpr) -> Self {
+        Self {
+            expr: Some(expr),
+            pending_logical_op: None,
+        }
+    }
+
+    /// Create a new filter with a case-sensitive text function
+    pub fn text<P: crate::FilterProperty>(
+        property: &P,
+        function: TextFunction,
+        value: impl Into<String>,
+    ) -> Self {
+        Self::from_expr(FilterExpr::TextMatch {
+            property: property.property_path().to_string(),
+            function,
+            value: value.into(),
+            ignore_case: false,
+        })
+    }
+
+    /// Create a new filter with a text function that ignores the case of both
+    /// the property and the value
+    pub fn text_ignoring_case<P: crate::FilterProperty>(
+        property: &P,
+        function: TextFunction,
+        value: impl Into<String>,
+    ) -> Self {
+        Self::from_expr(FilterExpr::TextMatch {
+            property: property.property_path().to_string(),
+            function,
+            value: value.into(),
+            ignore_case: true,
+        })
+    }
+
+    /// Create a new filter keeping resources whose collection `property` has a
+    /// member that `condition` keeps, or any member when it is empty
+    pub fn any<P: crate::FilterProperty>(property: &P, condition: Option<Self>) -> Self {
+        Self::lambda(property, "any", condition)
+    }
+
+    /// Create a new filter keeping resources for which `condition` keeps every
+    /// member of the collection `property`
+    pub fn all<P: crate::FilterProperty>(property: &P, condition: Self) -> Self {
+        Self::lambda(property, "all", Some(condition))
+    }
+
+    fn lambda<P: crate::FilterProperty>(
+        property: &P,
+        operator: &'static str,
+        condition: Option<Self>,
+    ) -> Self {
+        let condition = condition.and_then(|filter| filter.expr).map(|expr| {
+            // A nested lambda needs a variable of its own.
+            let variable = format!("item{}", expr.lambda_depth());
+            let expr = expr.under(&variable);
+            (variable, Box::new(expr))
+        });
+        Self::from_expr(FilterExpr::Lambda {
+            property: property.property_path().to_string(),
+            operator,
+            condition,
+        })
+    }
+
+    /// Create a new filter from a Boolean function bound to the filtered
+    /// resource, `call` being its qualified name and arguments
+    pub fn call(call: impl Into<String>) -> Self {
+        Self::from_expr(FilterExpr::Call {
+            property: None,
+            call: call.into(),
+        })
+    }
+
+    /// Add a whole filter after a logical operator
+    #[must_use]
+    pub fn then(self, other: Self) -> Self {
+        match other.expr {
+            Some(expr) => self.combine_with_pending_op(expr),
+            None => self,
+        }
+    }
+
+    /// Apply this filter to the resource that `property` leads to
+    #[must_use]
+    pub fn under<P: crate::FilterProperty>(mut self, property: &P) -> Self {
+        self.expr = self.expr.map(|expr| expr.under(property.property_path()));
+        self
+    }
+
+    /// The paths of the properties this filter tests, without those inside a
+    /// condition on a collection's members
+    #[must_use]
+    pub fn properties(&self) -> BTreeSet<&str> {
+        let mut properties = BTreeSet::new();
+        if let Some(expr) = &self.expr {
+            expr.collect_properties(&mut properties);
+        }
+        properties
+    }
 }
 
 /// Implement `FilterProperty` for `&str`
@@ -935,6 +1205,79 @@ mod tests {
         assert_eq!(
             filter.to_query_string(),
             "$filter=ProcessorSummary/Count eq 2 and MemorySummary/TotalSystemMemoryGiB gt 64"
+        );
+    }
+
+    #[test]
+    fn test_null_and_encoded_literals() {
+        let filter = FilterQuery::ne(&"Closed", FilterLiteral::Null)
+            .and()
+            .ge_then(&"Day", FilterLiteral::Encoded("2026-08-02".to_owned()));
+        assert_eq!(
+            filter.to_query_string(),
+            "$filter=Closed ne null and Day ge 2026-08-02"
+        );
+    }
+
+    #[test]
+    fn test_text_functions() {
+        let filter = FilterQuery::text(&"Name", TextFunction::StartsWith, "O'B")
+            .or()
+            .then(FilterQuery::text_ignoring_case(
+                &"Name",
+                TextFunction::Contains,
+                "MarKet",
+            ));
+        assert_eq!(
+            filter.to_query_string(),
+            "$filter=startswith(Name,'O''B') or contains(tolower(Name),'market')"
+        );
+    }
+
+    #[test]
+    fn test_joining_whole_filters_keeps_their_meaning() {
+        let either = FilterQuery::eq(&"A", 1).or().eq_then(&"B", 2);
+        let filter = FilterQuery::eq(&"C", 3).and().then(either);
+        assert_eq!(
+            filter.to_query_string(),
+            "$filter=C eq 3 and (A eq 1 or B eq 2)"
+        );
+    }
+
+    #[test]
+    fn test_nested_lambdas_have_their_own_variables() {
+        let line = FilterQuery::any(&"Lines", Some(FilterQuery::eq(&"Item/Number", 7)))
+            .and()
+            .eq_then(&"Open", true);
+        let filter = FilterQuery::any(&"Orders", Some(line)).under(&"Customer");
+        assert_eq!(
+            filter.to_query_string(),
+            "$filter=Customer/Orders/any(item1:item1/Lines/any(item0:item0/Item/Number eq 7) and item1/Open eq true)"
+        );
+        assert_eq!(
+            filter.properties().into_iter().collect::<Vec<_>>(),
+            ["Customer/Orders"]
+        );
+    }
+
+    #[test]
+    fn test_empty_and_all_lambdas() {
+        let filter = FilterQuery::any(&"Orders", None)
+            .and()
+            .then(FilterQuery::all(&"Orders", FilterQuery::eq(&"Open", false)));
+        assert_eq!(
+            filter.to_query_string(),
+            "$filter=Orders/any() and Orders/all(item0:item0/Open eq false)"
+        );
+    }
+
+    #[test]
+    fn test_bound_function() {
+        let call = || FilterQuery::call("Example.IsLate(days=3)");
+        assert_eq!(call().to_query_string(), "$filter=$it/Example.IsLate(days=3)");
+        assert_eq!(
+            call().under(&"Order").to_query_string(),
+            "$filter=Order/Example.IsLate(days=3)"
         );
     }
 }
