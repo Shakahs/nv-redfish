@@ -114,6 +114,8 @@ pub use query::FilterQuery;
 #[doc(inline)]
 pub use query::ToFilterLiteral;
 #[doc(inline)]
+pub use query::{FilterLiteral, TextFunction};
+#[doc(inline)]
 pub use raw::Raw;
 #[doc(inline)]
 pub use repair::DecodeError;

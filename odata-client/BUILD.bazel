@@ -1,0 +1,83 @@
+"""The runtime of the Rust client nv-redfish generates from an OData service's CSDL."""
+
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+load("//tools/lint:starlark_sources.bzl", "starlark_sources")
+
+package(default_visibility = ["//visibility:public"])
+
+rust_binary(
+    name = "generate_odata_url_symbols",
+    srcs = ["src/odata_url_symbols.rs"],
+    crate_root = "src/odata_url_symbols.rs",
+    edition = "2024",
+    deps = ["@odata_compiler_crates//:abnf"],
+)
+
+genrule(
+    name = "export_odata_url_symbols",
+    srcs = [
+        "@odata_url_abnf//file",
+        "@odata_aggregation_abnf//file",
+    ],
+    outs = ["url_symbols.rs"],
+    cmd = "$(execpath :generate_odata_url_symbols) $@ $(SRCS)",
+    tools = [":generate_odata_url_symbols"],
+)
+
+rust_library(
+    name = "odata_url_symbols",
+    srcs = [":url_symbols.rs"],
+    crate_root = ":url_symbols.rs",
+    edition = "2024",
+    tags = ["lint-genfiles"],
+)
+
+rust_library(
+    name = "odata_protocol",
+    srcs = [
+        "src/filter.rs",
+        "src/protocol.rs",
+    ],
+    crate_root = "src/protocol.rs",
+    edition = "2024",
+    deps = [
+        ":odata_url_symbols",
+        "@cargo_workspace_crates//:bigdecimal",
+        "@cargo_workspace_crates//:serde",
+        "@cargo_workspace_crates//:serde_json",
+        "@odata_compiler_crates//:nv-redfish-core",
+    ],
+)
+
+rust_test(
+    name = "predicates_test",
+    srcs = ["tests/predicates.rs"],
+    crate_root = "tests/predicates.rs",
+    edition = "2024",
+    deps = [
+        ":odata_protocol",
+        "@cargo_workspace_crates//:serde",
+        "@cargo_workspace_crates//:serde_json",
+    ],
+)
+
+rust_library(
+    name = "odata_client",
+    srcs = [
+        "src/changes.rs",
+        "src/odata.rs",
+        "src/query.rs",
+    ],
+    crate_root = "src/odata.rs",
+    edition = "2024",
+    deps = [
+        ":odata_protocol",
+        ":odata_url_symbols",
+        "@cargo_workspace_crates//:reqwest-0.13.5",
+        "@cargo_workspace_crates//:serde",
+        "@cargo_workspace_crates//:serde_json",
+        "@cargo_workspace_crates//:url",
+    ],
+)
+
+starlark_sources(name = "starlark_sources")

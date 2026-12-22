@@ -39,8 +39,6 @@ pub enum Error<'a> {
     InvalidImport(QualifiedName<'a>),
     /// A bound action whose binding type no entity set, or more than one, publishes.
     InvalidBinding(QualifiedName<'a>),
-    /// A resource has conflicting or invalid Core.ResourcePath constants.
-    InvalidResourcePath(String),
     /// Missing binding parameter for an action.
     NoBindingParameterForAction,
     /// Entity type was not found.
@@ -121,7 +119,6 @@ impl Display for Error<'_> {
             }
             Self::InvalidImport(name) => write!(f, "cannot resolve unbound operation import {name}"),
             Self::InvalidBinding(name) => write!(f, "bound action {name} needs exactly one entity set of its binding type"),
-            Self::InvalidResourcePath(name) => write!(f, "conflicting or non-string Core.ResourcePath on {name}"),
             Self::NoBindingParameterForAction => {
                 write!(f, "missing required binding parameter for action")
             }

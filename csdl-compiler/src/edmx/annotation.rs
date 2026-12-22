@@ -149,6 +149,9 @@ pub struct PropertyValue {
     pub collection: Option<AnnotationCollection>,
     #[serde(rename = "Record")]
     pub record: Option<AnnotationRecord>,
+    #[serde(rename = "@PropertyPath", alias = "PropertyPath")]
+    /// The path of a property of the annotated record.
+    pub property_path: Option<String>,
     #[serde(rename = "@NavigationPropertyPath")]
     pub navigation_path: Option<String>,
     #[serde(rename = "@Property")]

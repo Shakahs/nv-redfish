@@ -9,6 +9,8 @@ use std::{fs, path::PathBuf};
 struct Arguments {
     metadata: PathBuf,
     libraries: PathBuf,
+    /// The server's mapping of CSDL types to Scala.
+    scala_types: PathBuf,
     output: PathBuf,
 }
 
@@ -18,8 +20,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bundle = SchemaBundle::new(vec![metadata], vec![]);
     let service = bundle.compile_odata().map_err(|error| error.to_string())?;
     let libraries = serde_json::from_slice(&fs::read(args.libraries)?)?;
+    let scala = serde_json::from_slice(&fs::read(args.scala_types)?)?;
     fs::create_dir_all(&args.output)?;
-    for (name, source) in generate_libraries(&service, &libraries)? {
+    for (name, source) in generate_libraries(&service, &libraries, &scala)? {
         fs::write(args.output.join(format!("{name}.scala")), source)?;
     }
     Ok(())

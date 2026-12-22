@@ -41,6 +41,7 @@ pub mod settings_annotations;
 /// Mod definition
 pub mod mod_def;
 pub mod odata;
+mod predicates;
 
 /// Struct definition
 pub mod struct_def;
