@@ -58,6 +58,17 @@ struct CodeLabel {
     label: String,
 }
 
+#[derive(Deserialize)]
+struct DomainRelationship {
+    references: Vec<DomainReference>,
+}
+
+#[derive(Deserialize)]
+struct DomainReference {
+    target: String,
+    members: Vec<String>,
+}
+
 struct Module<'a> {
     library: &'a str,
     libraries: &'a Libraries,
@@ -261,8 +272,59 @@ fn domain_value_traits() -> TokenStream {
             fn present_domain_value<C: DomainScalarCell>(&self) -> Option<C> { None }
         }
 
+        /// Normalizing a text key preserves its declared type. Validated keys require their own constructor.
+        pub trait DomainText: DomainValue + AsRef<str> + From<String> {
+            #[must_use]
+            fn trimmed(&self) -> Self { Self::from(self.as_ref().trim().to_owned()) }
+
+            #[must_use]
+            fn trimmed_uppercase(&self) -> Self { Self::from(self.as_ref().trim().to_uppercase()) }
+        }
+
+        impl<T: DomainValue + AsRef<str> + From<String>> DomainText for T {}
+
         #(#primitives)*
     }
+}
+
+/// A reference number can name different records. The application selects its
+/// branch and requests the corresponding target type explicitly.
+// [impl -> dsn~preserve-erp-client-domain-types~1]
+fn integer_references(service: &ODataService<'_>) -> Result<BTreeMap<String, BTreeSet<String>>> {
+    let mut members = BTreeMap::new();
+    let mut references = Vec::new();
+    for (owner, declaration) in &service.types {
+        let properties = match declaration {
+            ServiceType::Entity(entity) => &entity.properties,
+            ServiceType::Value(Type::ComplexType(record)) => &record.properties,
+            _ => continue,
+        };
+        for field in properties {
+            let PropertyAttrs::StructuralProperty(property) = &field.attrs else { continue };
+            let OneOrCollection::One(name) = &property.ptype else { continue };
+            members.insert(format!("{owner}.{}", property.name.inner().inner()), name);
+            if let Some(term) = annotation(&property.annotations, "ERP.DomainRelationship") {
+                let json = term.string.as_deref().ok_or_else(|| Error::other("Missing domain relationship"))?;
+                references.push((name, serde_json::from_str::<DomainRelationship>(json)?));
+            }
+        }
+    }
+    let mut targets = BTreeMap::<String, BTreeSet<String>>::new();
+    for (source, relationship) in references {
+        let Some(ServiceType::Value(Type::TypeDefinition(number))) = service.types.get(&QualifiedName::from(source)) else { continue };
+        let underlying = number.underlying_type.to_string();
+        if !matches!(underlying.as_str(), "Edm.Int16" | "Edm.Int32" | "Edm.Int64") { continue; }
+        for reference in relationship.references {
+            let [member] = reference.members.as_slice() else { continue };
+            let path = format!("{}.{member}", reference.target);
+            let target = *members.get(&path).ok_or_else(|| Error::other(format!("Unknown reference {path}")))?;
+            let Some(ServiceType::Value(Type::TypeDefinition(key))) = service.types.get(&QualifiedName::from(target)) else { continue };
+            if target != source && key.underlying_type.to_string() == underlying {
+                targets.entry(source.to_string()).or_default().insert(target.to_string());
+            }
+        }
+    }
+    Ok(targets)
 }
 
 fn domain_rules(service: &ODataService<'_>) -> Result<BTreeMap<String, DomainRules>> {
@@ -273,29 +335,22 @@ fn domain_rules(service: &ODataService<'_>) -> Result<BTreeMap<String, DomainRul
             return Ok(());
         }
         let name = ty.inner().to_string();
-        let mut usage = DomainRules {
+        let integer_bound = |term| annotation(annotations, term).map(|bound|
+            bound.int_value.ok_or_else(|| Error::other(format!("expected an integer for {term} on {name}.{field}")))
+        ).transpose();
+        let usage = DomainRules {
             pattern: annotation(annotations, "Validation.Pattern").and_then(|a| a.string.clone()),
             limit: length_limit(length)?,
             currency: annotation(annotations, "Measures.ISOCurrency").is_some(),
-            ..DomainRules::default()
+            minimum: integer_bound("Validation.Minimum")?,
+            maximum: integer_bound("Validation.Maximum")?,
         };
-        // Stored records can lack a value that an edit has to supply, so the property states this rule and not its type.
-        let optional_when_stored = required_message(annotations, field).is_some();
-        if let Some(condition) = annotation(annotations, "Validation.Constraint").filter(|_| !optional_when_stored)
-            .and_then(|a| a.record.as_ref()).and_then(|r| r.property_value("Condition")) {
-            let nullable = condition.or.as_ref();
-            if nullable.is_some_and(|o| !o.eq.as_ref().is_some_and(|eq| eq.path == field && eq.null.is_some())) {
-                return Err(Error::other(format!("unsupported alternative for {name}.{field}")));
-            }
-            let range = nullable.and_then(|o| o.and.as_ref()).or(condition.and.as_ref());
-            let minimum = condition.ge.as_ref().or_else(|| nullable.and_then(|o| o.ge.as_ref()))
-                .or_else(|| range.and_then(|r| r.ge.as_ref()));
-            let maximum = range.and_then(|r| r.le.as_ref());
-            if minimum.is_none() || [minimum, maximum].into_iter().flatten().any(|bound| bound.path != field) {
-                return Err(Error::other(format!("unsupported constraint for {name}.{field}")));
-            }
-            usage.minimum = minimum.map(|b| b.int);
-            usage.maximum = maximum.map(|b| b.int);
+        if matches!((usage.minimum, usage.maximum), (Some(min), Some(max)) if min > max) {
+            return Err(Error::other(format!("minimum exceeds maximum for {name}.{field}")));
+        }
+        // Required text messages belong to the edit, while stored values can be absent.
+        if annotation(annotations, "Validation.Constraint").is_some() && required_message(annotations, field).is_none() {
+            return Err(Error::other(format!("unsupported constraint for {name}.{field}")));
         }
         let previous = rules.entry(name.clone()).or_insert_with(|| DomainRules {
             pattern: usage.pattern.clone(), limit: usage.limit, minimum: usage.minimum, maximum: usage.maximum,
@@ -340,6 +395,47 @@ fn domain_rules(service: &ODataService<'_>) -> Result<BTreeMap<String, DomainRul
 }
 
 impl Module<'_> {
+    fn reference_methods(
+        &self, source: &str, targets: &BTreeSet<String>, rules: &BTreeMap<String, DomainRules>, number: &TypeDefinition,
+    ) -> Result<TokenStream> {
+        let value = primitive(&number.underlying_type.to_string())?;
+        let source_type = self.type_path(source)?;
+        let checked = |name: &str| rules.get(name).is_some_and(|rule| rule.minimum.is_some() || rule.maximum.is_some());
+        let mut methods = TokenStream::new();
+        for target in targets {
+            let target_type = self.type_path(target)?;
+            let (_, name) = target.rsplit_once('.').ok_or_else(|| Error::other(format!("Unqualified type {target}")))?;
+            let name = to_snake(name);
+            if checked(source) {
+                let from = format_ident!("try_from_{name}");
+                methods.extend(quote! {
+                    pub fn #from(key: #target_type) -> Result<Self, <Self as TryFrom<#value>>::Error> {
+                        Self::try_from(key.into_inner())
+                    }
+                });
+            } else {
+                let from = format_ident!("from_{name}");
+                methods.extend(quote! {
+                    pub fn #from(key: #target_type) -> Self { Self::from(key.into_inner()) }
+                });
+            }
+            if checked(target) {
+                let to = format_ident!("try_to_{name}");
+                methods.extend(quote! {
+                    pub fn #to(self) -> Result<#target_type, <#target_type as TryFrom<#value>>::Error> {
+                        #target_type::try_from(self.into_inner())
+                    }
+                });
+            } else {
+                let to = format_ident!("to_{name}");
+                methods.extend(quote! {
+                    pub fn #to(self) -> #target_type { #target_type::from(self.into_inner()) }
+                });
+            }
+        }
+        Ok(quote!(impl #source_type { #methods }))
+    }
+
     fn code_labels(&self, annotations: &[Annotation]) -> Result<BTreeMap<String, String>> {
         let mut labels = BTreeMap::new();
         if let Some(term) = annotation(annotations, &self.libraries.code_labels) {
@@ -380,6 +476,13 @@ impl Module<'_> {
         annotations: &[Annotation],
     ) -> Result<(TokenStream, bool)> {
         let element = self.type_path(&ty.inner().to_string())?;
+        Ok(self.wrap_field(element, ty, nullable, navigation, annotations))
+    }
+
+    fn wrap_field(
+        &self, element: TokenStream, ty: &TypeName, nullable: Option<IsNullable>, navigation: bool,
+        annotations: &[Annotation],
+    ) -> (TokenStream, bool) {
         let (value, optional) = match ty {
             OneOrCollection::Collection(_) => {
                 let item = if flag(annotations, &self.libraries.sparse) {
@@ -392,20 +495,26 @@ impl Module<'_> {
             OneOrCollection::One(_) if navigation => (quote!(Box<#element>), true),
             OneOrCollection::One(_) => (element, nullable.is_none_or(|value| value.into_inner())),
         };
-        Ok((if optional { quote!(Option<#value>) } else { value }, optional))
+        (if optional { quote!(Option<#value>) } else { value }, optional)
     }
 
     fn field(
         &self, name: StructFieldName<'_>, ty: &TypeName, nullable: Option<IsNullable>,
         navigation: bool, annotations: &[Annotation],
     ) -> Result<TokenStream> {
-        let wire_name = name.rename();
         let (field, optional) = self.field_type(ty, nullable, navigation, annotations)?;
+        Ok(Self::declare_field(name, ty, field, optional))
+    }
+
+    fn binary_codec() -> TokenStream {
+        quote!(#[serde(with = "serde_with::As::<serde_with::base64::Base64<serde_with::base64::UrlSafe>>")])
+    }
+
+    fn declare_field(name: StructFieldName<'_>, ty: &TypeName, field: TokenStream, optional: bool) -> TokenStream {
+        let wire_name = name.rename();
         let omit = optional.then(|| quote!(#[serde(skip_serializing_if = "Option::is_none")]));
-        let binary = (ty.inner().to_string() == "Edm.Binary").then(|| {
-            quote!(#[serde(with = "serde_with::As::<serde_with::base64::Base64<serde_with::base64::UrlSafe>>")])
-        });
-        Ok(quote!(#[serde(rename = #wire_name)] #omit #binary pub #name: #field,))
+        let binary = (ty.inner().to_string() == "Edm.Binary").then(Self::binary_codec);
+        quote!(#[serde(rename = #wire_name)] #omit #binary pub #name: #field,)
     }
 
     fn record(&self, service: &ODataService<'_>, qualified: QualifiedName<'_>, name: &Ident, properties: &[(QualifiedName<'_>, &Property)]) -> Result<TokenStream> {
@@ -733,9 +842,12 @@ impl Module<'_> {
                         #domain_value
                     });
                 }
-                let decimal = (underlying == "Edm.Decimal")
-                    .then(|| quote!(#[serde(serialize_with = "bigdecimal::serde::json_num::serialize",
-                        deserialize_with = "::odata_protocol::read_decimal")]));
+                let codec = match underlying.as_str() {
+                    "Edm.Decimal" => quote!(#[serde(serialize_with = "bigdecimal::serde::json_num::serialize",
+                        deserialize_with = "::odata_protocol::read_decimal")]),
+                    "Edm.Binary" => Self::binary_codec(),
+                    _ => TokenStream::new(),
+                };
                 let calendar_date = (underlying == "Edm.Date").then(|| quote! {
                     impl ::std::fmt::Display for #name {
                         fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
@@ -749,7 +861,7 @@ impl Module<'_> {
                         }
                     }
                 });
-                quote!(#[serde(transparent)] pub struct #name(#decimal pub #value); #calendar_date)
+                quote!(#[serde(transparent)] pub struct #name(#codec pub #value); #calendar_date)
             }
             ServiceType::Value(Type::EnumType(codes)) => {
                 let labels = self.code_labels(&codes.annotations)?;
@@ -823,12 +935,41 @@ impl Module<'_> {
             .and_then(|value| value.collection.as_ref())
             .map(|collection| collection.property_paths.iter().map(String::as_str).collect())
             .unwrap_or_default();
+        self.insert_payload(service, qualified, name, &excluded, &BTreeSet::new())
+    }
+
+    /// Only a server-supplied key on the containing record can replace a required child field.
+    /// The partner's constraint identifies that field even when the key names differ.
+    fn supplied_by_parent<'a>(
+        parent: QualifiedName<'_>, generated_keys: &BTreeSet<&str>, child: &'a crate::edmx::EntityType,
+        partner: &str,
+    ) -> BTreeSet<&'a str> {
+        child.properties.iter().filter_map(|property| match &property.attrs {
+            PropertyAttrs::NavigationProperty(back) if property.name.inner().inner() == partner
+                && QualifiedName::from(back.ptype.inner()) == parent => Some(back),
+            _ => None,
+        }).flat_map(|back| &back.referential_constraints)
+            .filter(|link| generated_keys.contains(link.referenced_property.as_str()))
+            .map(|link| link.property.as_str()).collect()
+    }
+
+    fn insert_payload(
+        &self, service: &ODataService<'_>, qualified: QualifiedName<'_>, name: &Ident,
+        excluded: &BTreeSet<&str>, inherited: &BTreeSet<&str>,
+    ) -> Result<TokenStream> {
         let mut fields = TokenStream::new();
+        let mut nested = TokenStream::new();
         let mut declared = service.types.get(&qualified);
         while let Some(ServiceType::Entity(entity)) = declared {
+            let generated_keys: BTreeSet<_> = entity.key.iter().flat_map(|key| &key.property_ref)
+                .map(|key| key.name.inner().inner().as_str())
+                .filter(|key| excluded.contains(key) || (inherited.is_empty() && entity.properties.iter().any(|property|
+                    property.name.inner().inner() == *key && matches!(&property.attrs,
+                        PropertyAttrs::StructuralProperty(column) if flag(&column.annotations, "Core.Computed"))
+                ))).collect();
             for property in &entity.properties {
                 let wire = property.name.inner().inner();
-                if excluded.contains(wire.as_str()) { continue; }
+                if excluded.contains(wire.as_str()) || inherited.contains(wire.as_str()) { continue; }
                 let field = StructFieldName::new_property(&property.name);
                 match &property.attrs {
                     PropertyAttrs::StructuralProperty(column) => {
@@ -836,7 +977,21 @@ impl Module<'_> {
                         fields.extend(self.field(field, &column.ptype, column.nullable, false, &column.annotations)?);
                     }
                     PropertyAttrs::NavigationProperty(nav) if nav.contains_target == Some(true) => {
-                        fields.extend(self.field(field, &nav.ptype, Some(IsNullable::new(true)), true, &nav.annotations)?);
+                        let child_type = QualifiedName::from(nav.ptype.inner());
+                        let supplied = match (&nav.partner, service.types.get(&child_type)) {
+                            (Some(partner), Some(ServiceType::Entity(child))) =>
+                                Self::supplied_by_parent(qualified, &generated_keys, child, partner),
+                            _ => BTreeSet::new(),
+                        };
+                        if supplied.is_empty() {
+                            fields.extend(self.field(field, &nav.ptype, nav.nullable, true, &nav.annotations)?);
+                        } else {
+                            let member = format_ident!("{}{}", name, to_camel(wire));
+                            nested.extend(self.insert_payload(service, child_type, &member, &BTreeSet::new(), &supplied)?);
+                            let insert = format_ident!("{}Insert", member);
+                            let (value, optional) = self.wrap_field(quote!(#insert), &nav.ptype, nav.nullable, true, &nav.annotations);
+                            fields.extend(Self::declare_field(field, &nav.ptype, value, optional));
+                        }
                     }
                     PropertyAttrs::NavigationProperty(_) => {}
                 }
@@ -847,6 +1002,7 @@ impl Module<'_> {
         Ok(quote! {
             #[derive(Clone, Debug, PartialEq, ::serde::Serialize)]
             pub struct #insert { #fields }
+            #nested
         })
     }
 
@@ -1176,13 +1332,18 @@ pub fn generate_libraries(
     service: &ODataService<'_>, libraries: &Libraries,
 ) -> Result<BTreeMap<String, TokenStream>> {
     let rules = domain_rules(service)?;
+    let references = integer_references(service)?;
     let mut sources = BTreeMap::from([(libraries.domain_values.clone(), domain_value_traits())]);
     let mut namespaces = BTreeMap::<(&String, String), TokenStream>::new();
     for (qualified, ty) in &service.types {
         if let Some(library) = libraries.types.get(&qualified.to_string()) {
             let module = Module { library, libraries };
-            namespaces.entry((library, qualified.namespace.to_string())).or_default()
-                .extend(module.model(service, *qualified, ty, rules.get(&qualified.to_string()))?);
+            let fields = namespaces.entry((library, qualified.namespace.to_string())).or_default();
+            fields.extend(module.model(service, *qualified, ty, rules.get(&qualified.to_string()))?);
+            if let (Some(targets), ServiceType::Value(Type::TypeDefinition(number))) =
+                (references.get(&qualified.to_string()), ty) {
+                fields.extend(module.reference_methods(&qualified.to_string(), targets, &rules, number)?);
+            }
         }
     }
     for ((library, namespace), items) in namespaces {
@@ -1214,6 +1375,90 @@ mod failure_tests {
     use super::*;
     use crate::compiler::SchemaBundle;
     use crate::edmx::Edmx;
+
+    // [utest -> dsn~preserve-erp-client-domain-types~1]
+    #[test]
+    fn reference_numbers_convert_only_to_declared_keys_and_preserve_validation() {
+        let csdl = r#"<edmx:Edmx xmlns:edmx="http://docs.oasis-open.org/odata/ns/edmx" Version="4.01">
+          <edmx:DataServices><Schema xmlns="http://docs.oasis-open.org/odata/ns/edm" Namespace="Sales">
+            <TypeDefinition Name="EntryNumber" UnderlyingType="Edm.Int32"/>
+            <TypeDefinition Name="ItemNumber" UnderlyingType="Edm.Int32"/>
+            <TypeDefinition Name="VendorNo" UnderlyingType="Edm.Int32"/>
+            <TypeDefinition Name="BranchNo" UnderlyingType="Edm.Int32"/>
+            <EntityType Name="Entry">
+              <Key><PropertyRef Name="number"/></Key>
+              <Property Name="number" Type="Sales.EntryNumber" Nullable="false">
+                <Annotation Term="ERP.DomainRelationship" String='{"references":[
+                  {"target":"Sales.Entry","members":["item"]},
+                  {"target":"Sales.Entry","members":["vendor"]}]}'/>
+              </Property>
+              <Property Name="item" Type="Sales.ItemNumber"><Annotation Term="Validation.Minimum" Int="1"/></Property>
+              <Property Name="vendor" Type="Sales.VendorNo"/>
+              <Property Name="branch" Type="Sales.BranchNo"/>
+            </EntityType>
+            <EntityContainer Name="Service"><EntitySet Name="Entries" EntityType="Sales.Entry"/></EntityContainer>
+          </Schema></edmx:DataServices></edmx:Edmx>"#;
+        let bundle = SchemaBundle::new(vec![Edmx::parse(csdl).expect("CSDL parses")], vec![]);
+        let service = bundle.compile_odata().expect("service compiles");
+        let targets = integer_references(&service).expect("declared members resolve");
+        assert_eq!(targets["Sales.EntryNumber"], BTreeSet::from(["Sales.ItemNumber".into(), "Sales.VendorNo".into()]));
+        let libraries: Libraries = serde_json::from_value(serde_json::json!({
+            "CodeLabels": "ERP.CodeLabels", "DomainValues": "domain_values", "EnumValue": "ERP.EnumValue",
+            "LocalDateTime": "ERP.localDateTimeFormat", "OpenEnum": "ERP.openEnum", "OptionalCollection": "ERP.OptionalCollection",
+            "PermissionMapping": "ERP.Security.PermissionMapping", "PermissionType": "ERP.Security.ApplicationPermission",
+            "Roots": {"Entries": "sales"}, "ScalaPackage": "erp", "ScalaRuntime": "example.odata",
+            "Sensitive": "ERP.sensitive", "Sparse": "ERP.sparse", "UnitPrice": "ERP.UsdUnitPrice",
+            "Types": {"Sales.EntryNumber": "sales", "Sales.ItemNumber": "sales", "Sales.VendorNo": "vendors"}
+        })).expect("library assignments");
+        let numbers = service.types.iter().find_map(|(name, ty)| match ty {
+            ServiceType::Value(Type::TypeDefinition(value)) if name.to_string() == "Sales.EntryNumber" => Some(value),
+            _ => None,
+        }).expect("reference type");
+        let methods = Module { library: "sales", libraries: &libraries }
+            .reference_methods("Sales.EntryNumber", &targets["Sales.EntryNumber"], &domain_rules(&service).expect("rules"), numbers)
+            .expect("reference methods").to_string();
+        assert!(methods.contains("fn try_to_item_number"));
+        assert!(methods.contains("ItemNumber :: try_from"));
+        assert!(methods.contains("fn to_vendor_no"));
+        assert!(methods.contains("odata_rust_vendors"));
+        assert!(!methods.contains("fn to_item_number"));
+        assert!(!methods.contains("branch_no"));
+    }
+
+    #[test]
+    fn only_the_matching_partner_supplies_the_generated_part_of_a_composite_key() {
+        let csdl = r#"<edmx:Edmx xmlns:edmx="http://docs.oasis-open.org/odata/ns/edmx" Version="4.01">
+          <edmx:DataServices><Schema xmlns="http://docs.oasis-open.org/odata/ns/edm" Namespace="Sales">
+            <EntityType Name="Group">
+              <Key><PropertyRef Name="account"/><PropertyRef Name="number"/></Key>
+              <Property Name="account" Type="Edm.Int32" Nullable="false"/>
+              <Property Name="number" Type="Edm.Int32" Nullable="false"/>
+              <NavigationProperty Name="entries" Type="Collection(Sales.Entry)" ContainsTarget="true" Partner="group"/>
+            </EntityType>
+            <EntityType Name="Entry">
+              <Key><PropertyRef Name="account"/><PropertyRef Name="groupNumber"/><PropertyRef Name="item"/></Key>
+              <Property Name="account" Type="Edm.Int32" Nullable="false"/>
+              <Property Name="groupNumber" Type="Edm.Int32" Nullable="false"/>
+              <Property Name="item" Type="Edm.Int32" Nullable="false"/>
+              <NavigationProperty Name="group" Type="Sales.Group" Partner="entries">
+                <ReferentialConstraint Property="account" ReferencedProperty="account"/>
+                <ReferentialConstraint Property="groupNumber" ReferencedProperty="number"/>
+              </NavigationProperty>
+            </EntityType>
+            <EntityContainer Name="Service"><EntitySet Name="Groups" EntityType="Sales.Group"/></EntityContainer>
+          </Schema></edmx:DataServices></edmx:Edmx>"#;
+        let bundle = SchemaBundle::new(vec![Edmx::parse(csdl).expect("CSDL parses")], vec![]);
+        let service = bundle.compile_odata().expect("service compiles");
+        let parent = *service.types.keys().find(|ty| ty.to_string() == "Sales.Group").expect("group type");
+        let child = service.types.iter().find_map(|(name, ty)| match ty {
+            ServiceType::Entity(entity) if name.to_string() == "Sales.Entry" => Some(*entity),
+            _ => None,
+        }).expect("entry type");
+        let generated = BTreeSet::from(["number"]);
+        assert_eq!(Module::supplied_by_parent(parent, &generated, child, "group"), BTreeSet::from(["groupNumber"]));
+        assert!(Module::supplied_by_parent(parent, &generated, child, "unrelated").is_empty());
+        assert!(Module::supplied_by_parent(parent, &BTreeSet::new(), child, "group").is_empty());
+    }
 
     #[test]
     fn typed_error_annotation_must_match_the_declared_failure_type() {
