@@ -182,6 +182,16 @@ pub trait CollectionSource {
     /// Returns the service root or key encoding failure.
     fn collection_url(&self, endpoint: &str) -> Result<Url, Failure<Self::Error>>;
 
+    /// The collection property returned inline with its owning entity.
+    fn expansion(&self) -> Option<&'static str> { None }
+
+    fn query_url(&self, url: Url, query: &CollectionQuery<Self::Row>) -> Url {
+        match self.expansion() {
+            Some(name) => query.apply_expansion(url, name),
+            None => query.apply(url),
+        }
+    }
+
     /// # Errors
     /// Names the property a request has to filter by, or `$filter` itself, when the collection requires it.
     fn check_filter(&self, _query: &CollectionQuery<Self::Row>) -> Result<(), Failure<Self::Error>> { Ok(()) }
@@ -199,6 +209,26 @@ impl<O: CollectionOperation> CollectionSource for O {
     fn check_filter(&self, query: &CollectionQuery<Self::Row>) -> Result<(), Failure<Self::Error>> {
         query.missing_filter(O::REQUIRES_FILTER, O::REQUIRED_FILTERS).map_or(Ok(()), |missing| Err(Failure::InvalidParameter(missing)))
     }
+}
+
+/// Request the owning entity with a typed collection expanded inside it.
+// [impl -> dsn~read-lines-with-invoice~1]
+pub struct ExpandedCollection<O: EntitySet, R, const G: bool, const A: bool> {
+    pub parent: O,
+    pub key: <O::Row as KeyedEntity>::Key,
+    pub navigation: Navigation<O::Row, Vec<R>, G, A>,
+}
+
+impl<O: EntitySet, R: Projectable, const G: bool, const A: bool> CollectionSource for ExpandedCollection<O, R, G, A> {
+    type Row = R;
+    type Error = O::Error;
+    type Request = O;
+
+    fn collection_url(&self, endpoint: &str) -> Result<Url, Failure<Self::Error>> {
+        entity_url(endpoint, &self.parent, &self.key)
+    }
+
+    fn expansion(&self) -> Option<&'static str> { Some(self.navigation.name) }
 }
 
 /// The generated navigation and the parent whose records it selects.
@@ -276,7 +306,7 @@ impl ServiceClient {
     {
         operation.check_filter(query)?;
         let url = operation.collection_url(&self.endpoint)?;
-        self.read_collection_page::<O::Request, _>(query.apply(url), observe_status).await
+        self.read_collection_page::<O::Request, _>(operation.query_url(url, query), operation.expansion(), observe_status).await
     }
 
     /// Read one record by the entity set's generated CSDL key.
@@ -368,14 +398,15 @@ impl ServiceClient {
     ) -> Result<Vec<<O::Row as Projectable>::Projection>, Failure<O::Error>> {
         operation.check_filter(query)?;
         let collection = operation.collection_url(&self.endpoint)?;
-        let mut request = query.apply(collection.clone());
+        let mut request = operation.query_url(collection.clone(), query);
         let mut visited = HashSet::new();
         let mut records = Vec::new();
         loop {
             if !visited.insert(request.clone()) {
                 return Err(Failure::InvalidEndpoint);
             }
-            let page = self.read_collection_page::<O::Request, <O::Row as Projectable>::Projection>(request.clone(), &mut observe_status).await?;
+            let page = self.read_collection_page::<O::Request, <O::Row as Projectable>::Projection>(
+                request.clone(), operation.expansion(), &mut observe_status).await?;
             records.extend(page.value);
             let Some(link) = page.next_link else { return Ok(records) };
             request = collection_link(&collection, &request, &link).ok_or(Failure::InvalidEndpoint)?;
@@ -383,11 +414,25 @@ impl ServiceClient {
     }
 
     async fn read_collection_page<O: CollectionOperation, P: serde::de::DeserializeOwned>(
-        &self, url: Url, observe_status: impl FnOnce(u16))
+        &self, url: Url, expansion: Option<&str>, observe_status: impl FnOnce(u16))
         -> Result<CollectionPage<P>, Failure<O::Error>>
     {
         let (status, body) = self.receive_response(self.http.get(url), observe_status).await?;
         check_response::<O>(status, body.as_ref())?;
+        if let Some(name) = expansion {
+            // Expanded collections carry their annotations beside the property on the parent.
+            let mut parent: serde_json::Map<String, Value> = serde_json::from_slice(body.as_ref()).map_err(Failure::Contract)?;
+            let mut page = serde_json::Map::new();
+            if let Some(rows) = parent.remove(name) {
+                page.insert("value".to_owned(), rows);
+            }
+            for (key, value) in parent {
+                if let Some(annotation) = key.strip_prefix(name).filter(|suffix| suffix.starts_with('@')) {
+                    page.insert(annotation.to_owned(), value);
+                }
+            }
+            return serde_json::from_value(Value::Object(page)).map_err(Failure::Contract);
+        }
         serde_json::from_slice(body.as_ref()).map_err(Failure::Contract)
     }
 
