@@ -38,7 +38,6 @@ pub struct Libraries {
     pub scala_runtime: String,
     pub optional_collection: String,
     pub sparse: String,
-    pub local_date_time: String,
     /// The library that states what a domain type holds and how it presents.
     pub domain_values: String,
     pub sensitive: String,
@@ -237,8 +236,6 @@ fn domain_value_traits() -> TokenStream {
             Flag,
             /// A calendar date.
             Day,
-            /// A local date and time.
-            WallClock,
             /// An instant.
             Moment,
         }
@@ -257,7 +254,6 @@ fn domain_value_traits() -> TokenStream {
             fn measure(value: &dyn ::std::fmt::Display) -> Self;
             fn flag(value: bool) -> Self;
             fn day(value: ::jiff::civil::Date) -> Self;
-            fn wall_clock(value: ::jiff::civil::DateTime) -> Self;
             fn moment(value: ::jiff::Timestamp) -> Self;
         }
 
@@ -570,7 +566,7 @@ impl Module<'_> {
             };
             let required = is_required.then(|| quote!(#[serde(deserialize_with = "::odata_protocol::read_required_field")]));
             let predicates = if matches!(property.attrs, PropertyAttrs::StructuralProperty(_)) {
-                allowed.of_property(service, wire, ty, is_required, &self.libraries.local_date_time)?.marker()
+                allowed.of_property(service, wire, ty, is_required)?.marker()
             } else { None };
             let selector = if predicates.is_some() { quote!(#name::#constant.property) } else { quote!(#name::#constant) };
             projected_fields.extend(quote! {
@@ -660,8 +656,6 @@ impl Module<'_> {
                     "Edm.String" if listed.iter().any(|value| value.label.is_some()) =>
                         (quote!(Text), quote!(Some(C::coded(self.code(), self.label())))),
                     "Edm.String" if !listed.is_empty() => (quote!(Text), quote!(None)),
-                    "Edm.String" if flag(&scalar.annotations, &self.libraries.local_date_time) =>
-                        (quote!(WallClock), quote!(Some(C::wall_clock(self.0)))),
                     "Edm.String" => (quote!(Text), quote!(Some(C::text(self)))),
                     "Edm.Int16" | "Edm.Int32" | "Edm.Int64" => {
                         let number = if underlying == "Edm.Int64" { quote!(self.into_inner()) }
@@ -781,13 +775,8 @@ impl Module<'_> {
             }
             ServiceType::Value(Type::TypeDefinition(scalar)) => {
                 let underlying = scalar.underlying_type.to_string();
-                let value = if flag(&scalar.annotations, &self.libraries.local_date_time) {
-                    quote!(::jiff::civil::DateTime)
-                } else {
-                    primitive(&underlying)?
-                };
-                if !flag(&scalar.annotations, &self.libraries.local_date_time)
-                    && matches!(underlying.as_str(), "Edm.String" | "Edm.Boolean" | "Edm.Int16" | "Edm.Int32" | "Edm.Int64" | "Edm.Double") {
+                let value = primitive(&underlying)?;
+                if matches!(underlying.as_str(), "Edm.String" | "Edm.Boolean" | "Edm.Int16" | "Edm.Int32" | "Edm.Int64" | "Edm.Double") {
                     let mut checks = TokenStream::new();
                     if let Some(rules) = rules {
                         if let Some(pattern) = &rules.pattern { checks.extend(quote!(regex = #pattern,)); }
@@ -1404,7 +1393,7 @@ mod failure_tests {
         assert_eq!(targets["Sales.EntryNumber"], BTreeSet::from(["Sales.ItemNumber".into(), "Sales.VendorNo".into()]));
         let libraries: Libraries = serde_json::from_value(serde_json::json!({
             "CodeLabels": "ERP.CodeLabels", "DomainValues": "domain_values", "EnumValue": "ERP.EnumValue",
-            "LocalDateTime": "ERP.localDateTimeFormat", "OpenEnum": "ERP.openEnum", "OptionalCollection": "ERP.OptionalCollection",
+            "OpenEnum": "ERP.openEnum", "OptionalCollection": "ERP.OptionalCollection",
             "PermissionMapping": "ERP.Security.PermissionMapping", "PermissionType": "ERP.Security.ApplicationPermission",
             "Roots": {"Entries": "sales"}, "ScalaPackage": "erp", "ScalaRuntime": "example.odata",
             "Sensitive": "ERP.sensitive", "Sparse": "ERP.sparse", "UnitPrice": "ERP.UsdUnitPrice",

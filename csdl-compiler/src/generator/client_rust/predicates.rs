@@ -10,7 +10,7 @@ use std::io::Error;
 use proc_macro2::TokenStream;
 use quote::quote;
 
-use super::odata::{allowed_values, annotation, flag, records, string};
+use super::odata::{allowed_values, annotation, records, string};
 use crate::compiler::QualifiedName;
 use crate::compiler::service::{ODataService, Resource, ServiceType};
 use crate::edmx::{Annotation, AnnotationRecord, EntitySet, Type, TypeName};
@@ -61,14 +61,13 @@ impl Predicates {
     }
 
     /// The predicates a value of the type can be compared by, or none for a record, a collection or a stream.
-    fn of_type(service: &ODataService<'_>, ty: &TypeName, local_date_time: &str) -> Result<Self, Error> {
+    fn of_type(service: &ODataService<'_>, ty: &TypeName) -> Result<Self, Error> {
         let OneOrCollection::One(name) = ty else { return Ok(Self::NONE) };
         let qualified = QualifiedName::from(name);
         let primitive = match service.types.get(&qualified) {
             Some(ServiceType::Entity(_) | ServiceType::Value(Type::ComplexType(_))) => return Ok(Self::NONE),
             Some(ServiceType::Value(Type::EnumType(_))) => return Ok(Self::EQUALITY),
             Some(ServiceType::Value(Type::TypeDefinition(scalar))) => {
-                if flag(&scalar.annotations, local_date_time) { return Ok(Self::ORDERED); }
                 // A closed list of codes is compared by code, not searched.
                 if !allowed_values(scalar)?.is_empty() { return Ok(Self::EQUALITY); }
                 scalar.underlying_type.to_string()
@@ -186,9 +185,9 @@ impl<'a> RecordPredicates<'a> {
     }
 
     pub(super) fn of_property(
-        &self, service: &ODataService<'_>, name: &str, ty: &TypeName, required: bool, local_date_time: &str,
+        &self, service: &ODataService<'_>, name: &str, ty: &TypeName, required: bool,
     ) -> Result<Predicates, Error> {
-        let allowed = Predicates::of_type(service, ty, local_date_time)?.both(self.every);
+        let allowed = Predicates::of_type(service, ty)?.both(self.every);
         let allowed = self.restricted.get(name).map_or(allowed, |restricted| allowed.both(*restricted));
         Ok(Predicates { null: allowed.null && !required, ..allowed })
     }
@@ -225,7 +224,7 @@ mod tests {
                 panic!("expected a structural property")
             };
             let name = property.name.to_string();
-            let left = allowed.of_property(&service, &name, &structural.ptype, name == "number", "ERP.localDateTimeFormat")
+            let left = allowed.of_property(&service, &name, &structural.ptype, name == "number")
                 .expect("the type is declared");
             (name, left)
         }).collect()

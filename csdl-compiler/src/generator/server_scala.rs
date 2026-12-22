@@ -470,11 +470,7 @@ impl Generator<'_> {
     }
 
     fn scalar(&self, name: &str, qualified: &str, scalar: &TypeDefinition) -> Result<String> {
-        let value = if flag(&scalar.annotations, &self.libraries.local_date_time) {
-            "java.time.LocalDateTime"
-        } else {
-            primitive(&scalar.underlying_type.to_string())?
-        };
+        let value = primitive(&scalar.underlying_type.to_string())?;
         let values = self.runtime("ODataValue");
         let described = format!("{values}.named[{name}, {value}](\"{qualified}\", {name}(_), _.value)");
         Ok(format!("final case class {name}(value: {value})
@@ -1271,7 +1267,7 @@ mod tests {
     fn served_libraries() -> Libraries {
         serde_json::from_value(serde_json::json!({
             "CodeLabels": "ERP.CodeLabels", "DomainValues": "domain_values", "EnumValue": "ERP.EnumValue",
-            "LocalDateTime": "ERP.localDateTimeFormat", "OpenEnum": "ERP.openEnum", "OptionalCollection": "ERP.OptionalCollection",
+            "OpenEnum": "ERP.openEnum", "OptionalCollection": "ERP.OptionalCollection",
             "PermissionMapping": "ERP.Security.PermissionMapping", "PermissionType": "ERP.Security.ApplicationPermission",
             "Roots": {"Close": "task", "Read": "task", "TaskCollection": "task"}, "ScalaPackage": "erp", "ScalaRuntime": "example.odata",
             "Sensitive": "ERP.sensitive", "ServedActions": {"task": "example.db"}, "Sparse": "ERP.sparse", "UnitPrice": "ERP.UsdUnitPrice",
