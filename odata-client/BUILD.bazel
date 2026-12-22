@@ -42,10 +42,10 @@ rust_library(
     edition = "2024",
     deps = [
         ":odata_url_symbols",
+        "//vendor/nv-redfish/core:nv_redfish_core",
         "@cargo_workspace_crates//:bigdecimal",
         "@cargo_workspace_crates//:serde",
         "@cargo_workspace_crates//:serde_json",
-        "@odata_compiler_crates//:nv-redfish-core",
     ],
 )
 
