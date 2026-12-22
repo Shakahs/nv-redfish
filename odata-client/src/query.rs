@@ -448,6 +448,15 @@ impl<R> CollectionQuery<R> {
         options.finish().replace('+', "%20")
     }
 
+    pub(crate) fn apply_expansion(&self, mut url: Url, name: &str) -> Url {
+        let encoded = self.query_options();
+        let options = url::form_urlencoded::parse(encoded.as_bytes())
+            .map(|(key, value)| format!("{key}={value}")).collect::<Vec<_>>().join(";");
+        let expansion = if options.is_empty() { name.to_owned() } else { format!("{name}({options})") };
+        url.query_pairs_mut().append_pair(EXPAND, &expansion);
+        super::encode_query_spaces(url)
+    }
+
     #[must_use]
     pub fn apply(&self, mut url: Url) -> Url {
         self.append_options(&mut url.query_pairs_mut());
