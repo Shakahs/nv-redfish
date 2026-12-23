@@ -527,6 +527,7 @@ impl Module<'_> {
         let allowed = RecordPredicates::read(service, &types)?;
         let projection = format_ident!("{}Projection", name);
         let mut projected_fields = TokenStream::new();
+        let mut field_errors = TokenStream::new();
         let mut visitors = TokenStream::new();
         let selectors = properties.iter().map(|(declaring, property)| {
             let wire = property.name.inner().inner();
@@ -552,6 +553,26 @@ impl Module<'_> {
             let projected = if record_type {
                 quote!(<#value as ::odata_protocol::Projectable>::Projection)
             } else { value.clone() };
+            let field = StructFieldName::new_property(&property.name);
+            field_errors.extend(quote! {
+                if let ::odata_protocol::Projected::Invalid(reason) = &row.#field {
+                    return Some((#wire, reason));
+                }
+            });
+            if record_type {
+                let inspect = quote!(<#value as ::odata_protocol::Projectable>::first_invalid_field);
+                let nested = match ty {
+                    OneOrCollection::One(_) => quote!(#inspect(related)),
+                    OneOrCollection::Collection(_) if flag(inline, &self.libraries.sparse) =>
+                        quote!(related.iter().flatten().find_map(#inspect)),
+                    OneOrCollection::Collection(_) => quote!(related.iter().find_map(#inspect)),
+                };
+                field_errors.extend(quote! {
+                    if let ::odata_protocol::Projected::Value(related) = &row.#field {
+                        if let Some(error) = #nested { return Some(error); }
+                    }
+                });
+            }
             let (value, projected) = match ty {
                 OneOrCollection::Collection(_) if flag(inline, &self.libraries.sparse) =>
                     (quote!(Vec<Option<#value>>), quote!(Vec<Option<#projected>>)),
@@ -559,7 +580,6 @@ impl Module<'_> {
                 OneOrCollection::One(_) if record_type => (value, quote!(Box<#projected>)),
                 OneOrCollection::One(_) => (value, projected),
             };
-            let field = StructFieldName::new_property(&property.name);
             let is_required = match &property.attrs {
                 PropertyAttrs::StructuralProperty(p) => p.nullable.is_some_and(|v| !v.into_inner()),
                 PropertyAttrs::NavigationProperty(p) => p.nullable.is_some_and(|v| !v.into_inner()),
@@ -615,12 +635,17 @@ impl Module<'_> {
                 None => quote!(pub const #constant: ::odata_protocol::#marker<Self, #value, #groupable, #aggregatable> = #property;),
             })
         }).collect::<Result<Vec<_>>>()?;
+        let projection_argument = if properties.is_empty() { quote!(_) } else { quote!(row) };
         Ok(quote! {
             pub struct #name { #(#fields)* }
             impl #name { #(#selectors)* }
             impl ::odata_protocol::Projectable for #name {
                 type Projection = #projection;
                 fn aggregate_values(row: &Self::Projection) -> &::odata_protocol::AggregateValues { &row.aggregate_values }
+                fn first_invalid_field(#projection_argument: &Self::Projection) -> Option<(&'static str, &str)> {
+                    #field_errors
+                    None
+                }
             }
             #[derive(Clone, Debug, PartialEq, ::serde::Deserialize)]
             pub struct #projection {

@@ -47,8 +47,8 @@ pub enum ResponseShape {
     Empty,
 }
 
-pub trait Operation: Serialize {
-    type Output: DeserializeOwned;
+pub trait Operation: Serialize + Send + Sync {
+    type Output: DeserializeOwned + Send + Sync;
     type Error;
     const NAME: &'static str;
     const RESOURCE: Resource;
@@ -63,7 +63,7 @@ pub trait FilterFunction<R>: Serialize {
 }
 
 pub trait CollectionOperation: Operation<Output = Vec<Self::Row>> {
-    type Row: DeserializeOwned + Projectable;
+    type Row: DeserializeOwned + Projectable + Send + Sync;
     /// Whether the collection answers only filtered requests.
     const REQUIRES_FILTER: bool = false;
     /// The properties every filter of the collection has to compare.
@@ -75,7 +75,7 @@ pub trait EntitySet: CollectionOperation<Row: KeyedEntity> {}
 
 /// An entity set accepting new records of its generated insertion type.
 pub trait InsertableEntitySet: EntitySet {
-    type Insert: Serialize;
+    type Insert: Serialize + Send + Sync;
 }
 
 /// An entity set whose stored records may be deleted by key.
@@ -84,7 +84,7 @@ pub trait DeletableEntitySet: EntitySet {}
 /// An entity set whose stored records the caller may change, field by field.
 pub trait EditableEntitySet: EntitySet {
     /// The fields an edit may change, each left unchanged unless set or cleared.
-    type Update: Serialize;
+    type Update: Serialize + Send + Sync;
 }
 
 /// What an edit does to one field of a stored record.
@@ -124,9 +124,11 @@ pub trait KeyedEntity: Projectable {
 }
 
 pub trait Projectable {
-    type Projection: DeserializeOwned;
+    type Projection: DeserializeOwned + Send + Sync;
     /// The measures a transformed row carries beside its properties.
     fn aggregate_values(row: &Self::Projection) -> &AggregateValues;
+    /// The first field that failed to decode, including fields in related records.
+    fn first_invalid_field(row: &Self::Projection) -> Option<(&'static str, &str)>;
 }
 
 /// A selected value can be absent, explicitly null, readable or invalid.

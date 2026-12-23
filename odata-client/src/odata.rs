@@ -2,14 +2,19 @@
 
 mod changes;
 mod query;
-pub use changes::{Change, ChangePage, DeltaLink, decode_changes};
+mod reqwest_http_client;
+pub use changes::{Change, ChangePage, DeltaLink, UncheckedChangePage};
 pub use query::{AggregateMethod, CollectionQuery, NavigationPath, ProjectionPath, PropertyPath, RelatedRecordsExpansion, SortDirection};
-use odata_url_symbols::{AT, NULL, ODATA_MAXVERSION};
-use odata_protocol::{JSON_MEDIA_TYPE, ODATA_VERSION, format_literal};
-use serde::Deserialize;
+pub use reqwest_http_client::{ReqwestHttpClient, ReqwestHttpClientError};
+use http::{HeaderMap, HeaderName, HeaderValue};
+use nv_redfish_bmc_http::{BmcCredentials, HttpClient, ModificationDecodeError};
+use nv_redfish_core::{ModificationResponse, NoRepair, ODataETag, ODataId};
+use odata_url_symbols::AT;
+use odata_protocol::{ODATA_VERSION, format_literal};
+use serde::{Deserialize, de::{DeserializeOwned, Error, IgnoredAny}};
 use serde_json::Value;
 use std::collections::HashSet;
-use reqwest::{Client, Url, header::{ACCEPT, CONTENT_TYPE}};
+use url::Url;
 
 pub use odata_protocol::{AllowedPredicates, BoundAction, CollectionOperation, CollectionPredicate, DeletableEntitySet, DomainValueVisitor, EditableEntitySet, EntitySet, FieldChange, FilterableProperty, InsertableEntitySet, KeyedEntity, Literal, Navigation, Operation, Projectable, Projected, ProjectedProperty, PropertyFilter, RecordOrRecordCollection, Resource, ResponseShape};
 
@@ -18,7 +23,7 @@ pub enum Failure<E> {
     SessionEnded,
     InvalidEndpoint,
     InvalidParameter(&'static str),
-    Transport(reqwest::Error),
+    Transport(ReqwestHttpClientError),
     Contract(serde_json::Error),
     Service { status: u16, error: E },
     /// The service refused the values the request gave these fields.
@@ -41,6 +46,23 @@ impl<E> Failure<E> {
             Self::Http { status, .. } | Self::Service { status, .. } => Some(*status),
             Self::RejectedFields(_) => Some(400),
             _ => None,
+        }
+    }
+}
+
+impl<E> Failure<E> {
+    /// A refusal that declares no error of its own, an answer that is not the declared type, or no answer.
+    #[must_use]
+    pub fn from_request_error(error: ReqwestHttpClientError) -> Self {
+        match error {
+            ReqwestHttpClientError::Response(ModificationDecodeError::InvalidResponse { status, .. }) =>
+                Self::Http { status: status.as_u16(), message: None },
+            ReqwestHttpClientError::Response(ModificationDecodeError::Json(error)) | ReqwestHttpClientError::Encode(error) =>
+                Self::Contract(error),
+            // The error names the property that did not decode.
+            ReqwestHttpClientError::Response(ModificationDecodeError::Decode(error)) =>
+                Self::Contract(serde_json::Error::custom(error)),
+            unanswered => Self::Transport(unanswered),
         }
     }
 }
@@ -72,9 +94,9 @@ pub struct CollectionPage<T> {
     #[serde(rename = "@odata.count", alias = "@count")]
     pub count: Option<u64>,
     #[serde(rename = "@odata.nextLink", alias = "@nextLink")]
-    pub next_link: Option<String>,
+    pub next_link: Option<ODataId>,
     #[serde(rename = "@odata.deltaLink", alias = "@deltaLink")]
-    pub delta_link: Option<String>,
+    pub delta_link: Option<ODataId>,
 }
 
 fn collection_link(collection: &Url, response: &Url, link: &str) -> Option<Url> {
@@ -248,47 +270,80 @@ impl<O: EntitySet, R: Projectable, const G: bool, const A: bool> CollectionSourc
     }
 }
 
-/// Decode the declared output or operation error.
-///
-/// # Errors
-/// Reports service rejections and payloads that violate the declared shape.
-pub fn decode_response<O: Operation>(status: u16, body: &[u8]) -> Result<O::Output, Failure<O::Error>> {
-    check_response::<O>(status, body)?;
-    match O::RESPONSE {
-        ResponseShape::Value => serde_json::from_slice::<Envelope<O::Output>>(body).map(|item| item.value),
-        ResponseShape::Empty if status == 204 => serde_json::from_slice(NULL.as_bytes()),
-        ResponseShape::Record | ResponseShape::Empty => serde_json::from_slice(body),
-    }.map_err(Failure::Contract)
-}
-
-fn check_response<O: Operation>(status: u16, body: &[u8]) -> Result<(), Failure<O::Error>> {
-    if !(200..300).contains(&status) {
-        let Ok(ErrorEnvelope { error }) = serde_json::from_slice(body) else {
-            return Err(Failure::Http { status, message: None });
-        };
-        if let Some(code) = error.code
-            && let Some(outcome) = O::decode_error(status, &code, &Value::Object(error.fields))
-        {
-            return Err(Failure::Service { status, error: outcome });
-        }
-        if status == 400 && !error.details.is_empty() {
-            return Err(Failure::RejectedFields(error.details));
-        }
-        return Err(Failure::Http { status, message: error.message });
+/// The operation's declared error in a refused response, its refused fields, or the status alone.
+#[must_use]
+pub fn decode_http_failure<O: Operation>(status: u16, body: &str) -> Failure<O::Error> {
+    let Ok(ErrorEnvelope { error }) = serde_json::from_str(body) else {
+        return Failure::Http { status, message: None };
+    };
+    if let Some(code) = error.code
+        && let Some(outcome) = O::decode_error(status, &code, &Value::Object(error.fields))
+    {
+        return Failure::Service { status, error: outcome };
     }
-    Ok(())
+    if status == 400 && !error.details.is_empty() {
+        return Failure::RejectedFields(error.details);
+    }
+    Failure::Http { status, message: error.message }
 }
 
+fn request_failure<O: Operation>(error: ReqwestHttpClientError, observe_status: impl FnOnce(u16)) -> Failure<O::Error> {
+    if let ReqwestHttpClientError::Response(ModificationDecodeError::InvalidResponse { status, text, .. }) = &error {
+        observe_status(status.as_u16());
+        return decode_http_failure::<O>(status.as_u16(), text);
+    }
+    Failure::from_request_error(error)
+}
+
+/// The record a change answered with, or the empty output of an operation that answers nothing.
+fn answered_output<T: DeserializeOwned, E>(answer: ModificationResponse<T>) -> Result<T, Failure<E>> {
+    let document = match answer {
+        ModificationResponse::Entity(output) => return Ok(output),
+        ModificationResponse::Task(_) => return Err(Failure::Http { status: 202, message: None }),
+        ModificationResponse::Message(document) => document,
+        ModificationResponse::Empty => Value::Null,
+    };
+    serde_json::from_value(document).map_err(Failure::Contract)
+}
+
+const MAXIMUM_VERSION: HeaderName = HeaderName::from_static("odata-maxversion");
+const PREFER: HeaderName = HeaderName::from_static("prefer");
+const RETURN_REPRESENTATION: &str = "return=representation";
+
+/// A generated service addressed at one endpoint.
+///
+/// Each request reports the status of a refused response to the caller's `observe_status`.
 #[derive(Clone, Debug)]
 pub struct ServiceClient {
-    http: Client,
+    http: ReqwestHttpClient,
     endpoint: String,
+    headers: HeaderMap,
 }
 
 impl ServiceClient {
     #[must_use]
     pub fn new(endpoint: String) -> Self {
-        Self { http: Client::new(), endpoint }
+        Self::with_custom_headers(endpoint, HeaderMap::new())
+    }
+
+    /// A client sending `headers` with every request.
+    #[must_use]
+    pub fn with_custom_headers(endpoint: String, mut headers: HeaderMap) -> Self {
+        headers.insert(MAXIMUM_VERSION, HeaderValue::from_static(ODATA_VERSION));
+        Self { http: ReqwestHttpClient::default(), endpoint, headers }
+    }
+
+    fn headers_preferring(&self, preference: &'static str) -> HeaderMap {
+        let mut headers = self.headers.clone();
+        headers.insert(PREFER, HeaderValue::from_static(preference));
+        headers
+    }
+
+    async fn read<O: Operation, T: DeserializeOwned + Send + Sync>(
+        &self, url: Url, headers: &HeaderMap, observe_status: impl FnOnce(u16),
+    ) -> Result<T, Failure<O::Error>> {
+        self.http.get(url, &BmcCredentials::Anonymous, None, headers, &NoRepair).await
+            .map_err(|error| request_failure::<O>(error, observe_status))
     }
 
     #[must_use]
@@ -327,12 +382,10 @@ impl ServiceClient {
         observe_status: impl FnOnce(u16),
     ) -> Result<<O::Row as Projectable>::Projection, Failure<O::Error>> {
         let url = operation_url(&self.endpoint, operation)?;
-        let request = self.http.post(url).header(CONTENT_TYPE, JSON_MEDIA_TYPE)
-            .header("Prefer", "return=representation")
-            .body(serde_json::to_vec(insert).map_err(Failure::Contract)?);
-        let (status, body) = self.receive_response(request, observe_status).await?;
-        check_response::<O>(status, body.as_ref())?;
-        serde_json::from_slice(body.as_ref()).map_err(Failure::Contract)
+        let headers = self.headers_preferring(RETURN_REPRESENTATION);
+        let answer = self.http.post(url, insert, &BmcCredentials::Anonymous, &headers).await
+            .map_err(|error| request_failure::<O>(error, observe_status))?;
+        answered_output(answer)
     }
 
     /// Delete the stored record identified by its generated key.
@@ -343,8 +396,8 @@ impl ServiceClient {
         observe_status: impl FnOnce(u16),
     ) -> Result<(), Failure<O::Error>> {
         let url = entity_url(&self.endpoint, operation, key)?;
-        let (status, body) = self.receive_response(self.http.delete(url), observe_status).await?;
-        check_response::<O>(status, body.as_ref())
+        self.http.delete::<IgnoredAny>(url, &BmcCredentials::Anonymous, &self.headers).await
+            .map(|_| ()).map_err(|error| request_failure::<O>(error, observe_status))
     }
 
     /// Change the fields `update` sets or clears on one stored record, and read the record as stored.
@@ -355,12 +408,12 @@ impl ServiceClient {
         update: &O::Update, observe_status: impl FnOnce(u16),
     ) -> Result<<O::Row as Projectable>::Projection, Failure<O::Error>> {
         let url = entity_url(&self.endpoint, operation, key)?;
-        let request = self.http.patch(url).header(CONTENT_TYPE, JSON_MEDIA_TYPE)
-            .header("Prefer", "return=representation")
-            .body(serde_json::to_vec(update).map_err(Failure::Contract)?);
-        let (status, body) = self.receive_response(request, observe_status).await?;
-        check_response::<O>(status, body.as_ref())?;
-        serde_json::from_slice(body.as_ref()).map_err(Failure::Contract)
+        let headers = self.headers_preferring(RETURN_REPRESENTATION);
+        // The service versions no record, so the change applies to whatever the key holds, as nv-redfish's own does.
+        let any_version = ODataETag::from("*".to_owned());
+        let answer = self.http.patch(url, any_version, update, &BmcCredentials::Anonymous, &headers).await
+            .map_err(|error| request_failure::<O>(error, observe_status))?;
+        answered_output(answer)
     }
 
     /// Read a complete keyed entity and the relationships requested for it.
@@ -371,9 +424,7 @@ impl ServiceClient {
         related: &RelatedRecordsExpansion<O::Row>, observe_status: impl FnOnce(u16),
     ) -> Result<O::Row, Failure<O::Error>> {
         let url = related.apply(entity_url(&self.endpoint, operation, key)?);
-        let (status, body) = self.receive_response(self.http.get(url), observe_status).await?;
-        check_response::<O>(status, body.as_ref())?;
-        serde_json::from_slice(body.as_ref()).map_err(Failure::Contract)
+        self.read::<O, _>(url, &self.headers, observe_status).await
     }
 
     /// Read a keyed entity with typed property selection and navigation expansion.
@@ -384,9 +435,7 @@ impl ServiceClient {
         query: &CollectionQuery<O::Row>, observe_status: impl FnOnce(u16),
     ) -> Result<<O::Row as Projectable>::Projection, Failure<O::Error>> {
         let url = query.apply(entity_url(&self.endpoint, operation, key)?);
-        let (status, body) = self.receive_response(self.http.get(url), observe_status).await?;
-        check_response::<O>(status, body.as_ref())?;
-        serde_json::from_slice(body.as_ref()).map_err(Failure::Contract)
+        self.read::<O, _>(url, &self.headers, observe_status).await
     }
 
     /// Read a complete collection query, following the service's continuation links.
@@ -409,19 +458,17 @@ impl ServiceClient {
                 request.clone(), operation.expansion(), &mut observe_status).await?;
             records.extend(page.value);
             let Some(link) = page.next_link else { return Ok(records) };
-            request = collection_link(&collection, &request, &link).ok_or(Failure::InvalidEndpoint)?;
+            request = collection_link(&collection, &request, &link.to_string()).ok_or(Failure::InvalidEndpoint)?;
         }
     }
 
-    async fn read_collection_page<O: CollectionOperation, P: serde::de::DeserializeOwned>(
+    async fn read_collection_page<O: CollectionOperation, P: DeserializeOwned + Send + Sync>(
         &self, url: Url, expansion: Option<&str>, observe_status: impl FnOnce(u16))
         -> Result<CollectionPage<P>, Failure<O::Error>>
     {
-        let (status, body) = self.receive_response(self.http.get(url), observe_status).await?;
-        check_response::<O>(status, body.as_ref())?;
         if let Some(name) = expansion {
             // Expanded collections carry their annotations beside the property on the parent.
-            let mut parent: serde_json::Map<String, Value> = serde_json::from_slice(body.as_ref()).map_err(Failure::Contract)?;
+            let mut parent: serde_json::Map<String, Value> = self.read::<O, _>(url, &self.headers, observe_status).await?;
             let mut page = serde_json::Map::new();
             if let Some(rows) = parent.remove(name) {
                 page.insert("value".to_owned(), rows);
@@ -433,10 +480,10 @@ impl ServiceClient {
             }
             return serde_json::from_value(Value::Object(page)).map_err(Failure::Contract);
         }
-        serde_json::from_slice(body.as_ref()).map_err(Failure::Contract)
+        self.read::<O, _>(url, &self.headers, observe_status).await
     }
 
-    /// Send a generated operation and report the HTTP status to the workspace.
+    /// Send a generated operation, within `timeout` when one is given.
     ///
     /// # Errors
     /// Reports serialization, transport, protocol and declared service failures.
@@ -444,8 +491,7 @@ impl ServiceClient {
         -> Result<O::Output, Failure<O::Error>>
     {
         let url = operation_url(&self.endpoint, operation)?;
-        let (status, body) = self.send_request(operation, url, timeout, observe_status).await?;
-        decode_response::<O>(status, body.as_ref())
+        self.send_operation(operation, url, &self.http.with_timeout(timeout), observe_status).await
     }
 
     /// Send a generated operation whose answer carries `related` inline. An operation sent without them answers each
@@ -460,41 +506,36 @@ impl ServiceClient {
         O::Output: RecordOrRecordCollection<R>,
     {
         let url = related.apply(operation_url(&self.endpoint, operation)?);
-        let (status, body) = self.send_request(operation, url, None, observe_status).await?;
-        decode_response::<O>(status, body.as_ref())
+        self.send_operation(operation, url, &self.http, observe_status).await
     }
 
-    async fn send_request<O: Operation>(&self, operation: &O, url: Url, timeout: Option<std::time::Duration>, observe_status: impl FnOnce(u16))
-        -> Result<(u16, impl AsRef<[u8]>), Failure<O::Error>>
-    {
-        let request = match O::RESOURCE {
-            Resource::Action => self.http.post(url)
-                .header(CONTENT_TYPE, JSON_MEDIA_TYPE)
-                .body(serde_json::to_vec(operation).map_err(Failure::Contract)?),
+    async fn send_operation<O: Operation>(
+        &self, operation: &O, url: Url, http: &ReqwestHttpClient, observe_status: impl FnOnce(u16),
+    ) -> Result<O::Output, Failure<O::Error>> {
+        match O::RESPONSE {
+            ResponseShape::Value => self.request_output::<O, Envelope<O::Output>>(operation, url, http, observe_status).await
+                .map(|envelope| envelope.value),
+            ResponseShape::Record | ResponseShape::Empty => self.request_output(operation, url, http, observe_status).await,
+        }
+    }
+
+    async fn request_output<O: Operation, T: DeserializeOwned + Send + Sync>(
+        &self, operation: &O, url: Url, http: &ReqwestHttpClient, observe_status: impl FnOnce(u16),
+    ) -> Result<T, Failure<O::Error>> {
+        let credentials = &BmcCredentials::Anonymous;
+        let answer = match O::RESOURCE {
+            Resource::EntitySet | Resource::Function(_) =>
+                http.get(url, credentials, None, &self.headers, &NoRepair).await.map(ModificationResponse::Entity),
+            Resource::Action => http.post(url, operation, credentials, &self.headers).await,
             // The URL addresses the bound record, so the body carries only the remaining parameters.
             Resource::BoundAction(bound) => {
                 let mut body = serde_json::to_value(operation).map_err(Failure::Contract)?;
                 if let (Some((field, _)), Some(parameters)) = (bound.binding, body.as_object_mut()) {
                     parameters.remove(field);
                 }
-                self.http.post(url).header(CONTENT_TYPE, JSON_MEDIA_TYPE)
-                    .body(serde_json::to_vec(&body).map_err(Failure::Contract)?)
+                http.post(url, &body, credentials, &self.headers).await
             }
-            Resource::EntitySet | Resource::Function(_) => self.http.get(url),
         };
-        let request = if let Some(limit) = timeout { request.timeout(limit) } else { request };
-        self.receive_response(request, observe_status).await
-    }
-
-    async fn receive_response<E>(&self, request: reqwest::RequestBuilder, observe_status: impl FnOnce(u16))
-        -> Result<(u16, impl AsRef<[u8]>), Failure<E>>
-    {
-        let response = request.header(ACCEPT, JSON_MEDIA_TYPE)
-            .header(ODATA_MAXVERSION, ODATA_VERSION)
-            .send().await.map_err(Failure::Transport)?;
-        let status = response.status().as_u16();
-        observe_status(status);
-        let bytes = response.bytes().await.map_err(Failure::Transport)?;
-        Ok((status, bytes))
+        answered_output(answer.map_err(|error| request_failure::<O>(error, observe_status))?)
     }
 }

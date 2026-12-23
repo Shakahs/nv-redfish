@@ -12,14 +12,14 @@ rust_library(
     version = "0.1.0",
     visibility = ["//visibility:public"],
     deps = [
-        "@odata_compiler_crates//:futures-core",
-        "@odata_compiler_crates//:futures-io",
-        "@odata_compiler_crates//:rust_decimal",
-        "@odata_compiler_crates//:serde",
-        "@odata_compiler_crates//:serde_json",
-        "@odata_compiler_crates//:serde_path_to_error",
-        "@odata_compiler_crates//:time",
-        "@odata_compiler_crates//:uuid",
+        "@cargo_workspace_crates//:futures-core",
+        "@cargo_workspace_crates//:futures-io",
+        "@cargo_workspace_crates//:rust_decimal",
+        "@cargo_workspace_crates//:serde",
+        "@cargo_workspace_crates//:serde_json",
+        "@cargo_workspace_crates//:serde_path_to_error",
+        "@cargo_workspace_crates//:time",
+        "@cargo_workspace_crates//:uuid",
     ],
 )
 

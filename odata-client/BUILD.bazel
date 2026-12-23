@@ -67,17 +67,24 @@ rust_library(
         "src/changes.rs",
         "src/odata.rs",
         "src/query.rs",
+        "src/reqwest_http_client.rs",
     ],
     crate_root = "src/odata.rs",
     edition = "2024",
     deps = [
         ":odata_protocol",
         ":odata_url_symbols",
+        "//vendor/nv-redfish/bmc-http:nv_redfish_bmc_http",
+        "//vendor/nv-redfish/core:nv_redfish_core",
+        "@cargo_workspace_crates//:http",
         "@cargo_workspace_crates//:reqwest-0.13.5",
         "@cargo_workspace_crates//:serde",
         "@cargo_workspace_crates//:serde_json",
         "@cargo_workspace_crates//:url",
-    ],
+    ] + select({
+        "@platforms//cpu:wasm32": ["@cargo_workspace_crates//:send_wrapper"],
+        "//conditions:default": [],
+    }),
 )
 
 starlark_sources(name = "starlark_sources")

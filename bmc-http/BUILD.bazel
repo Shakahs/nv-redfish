@@ -1,0 +1,30 @@
+"""nv-redfish's HTTP client contract and response decoding, without its socket-based reqwest client."""
+
+load("@rules_rust//rust:defs.bzl", "rust_library")
+load("//tools/lint:starlark_sources.bzl", "starlark_sources")
+
+rust_library(
+    name = "nv_redfish_bmc_http",
+    srcs = [
+        "src/cache.rs",
+        "src/credentials.rs",
+        "src/lib.rs",
+        "src/response.rs",
+    ],
+    compile_data = ["README.md"],
+    crate_root = "src/lib.rs",
+    edition = "2018",
+    version = "0.1.0",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//vendor/nv-redfish/core:nv_redfish_core",
+        "@cargo_workspace_crates//:http",
+        "@cargo_workspace_crates//:percent-encoding",
+        "@cargo_workspace_crates//:serde",
+        "@cargo_workspace_crates//:serde_json",
+        "@cargo_workspace_crates//:serde_path_to_error",
+        "@cargo_workspace_crates//:url",
+    ],
+)
+
+starlark_sources(name = "starlark_sources")

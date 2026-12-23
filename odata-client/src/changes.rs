@@ -1,11 +1,11 @@
 //! `OData` change tracking on entity collections.
-use super::{CollectionOperation, CollectionQuery, Failure, Projectable, ServiceClient, check_response, collection_link, operation_url};
+use super::{CollectionOperation, CollectionQuery, Failure, Projectable, ServiceClient, collection_link, operation_url};
+use nv_redfish_core::ODataId;
 use odata_url_symbols::DELTATOKEN;
-use reqwest::Url;
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::Deserialize;
+use url::Url;
 
-pub const TRACK_CHANGES: &str = "odata.track-changes";
-pub const PREFER: &str = "Prefer";
+const TRACK_CHANGES: &str = "odata.track-changes";
 
 #[derive(Debug)]
 pub enum Change<T, K> {
@@ -44,11 +44,12 @@ enum Entry<T> {
     Updated(Box<T>),
 }
 
+/// A change feed as the service wrote it, before its links are held to the collection it was read from.
 #[derive(Deserialize)]
-struct Feed<T> {
+pub struct UncheckedChangePage<T> {
     value: Vec<Entry<T>>,
     #[serde(rename = "@odata.deltaLink", alias = "@deltaLink")]
-    link: String,
+    link: ODataId,
 }
 
 fn checked_link(collection: &Url, link: &str) -> Option<DeltaLink> {
@@ -57,28 +58,27 @@ fn checked_link(collection: &Url, link: &str) -> Option<DeltaLink> {
         .then_some(DeltaLink(url))
 }
 
-/// Decode a change feed keyed by a single numeric entity key.
-///
-/// # Errors
-/// Rejects incomplete feeds and links that leave the selected workspace collection.
-pub fn decode_changes<T: DeserializeOwned, K: std::str::FromStr, E>(
-    collection: &Url, body: &[u8],
-) -> Result<ChangePage<T, K>, Failure<E>> {
-    let feed = serde_json::from_slice::<Feed<T>>(body).map_err(Failure::Contract)?;
-    let next = checked_link(collection, &feed.link).ok_or(Failure::InvalidEndpoint)?;
-    let changes = feed.value.into_iter().map(|entry| {
-        let id = match entry {
-            Entry::Updated(record) => return Ok(Change::Updated(record)),
-            Entry::Removed { id, removed: Removal { reason: RemovalReason::Changed | RemovalReason::Deleted } }
-            | Entry::Inactive { id, reason: RemovalReason::Changed | RemovalReason::Deleted } => id,
-        };
-        let entity = collection.join(&id).map_err(|_| Failure::InvalidEndpoint)?;
-        let key = entity.path().strip_prefix(collection.path()).and_then(|tail| tail.strip_prefix('('))
-            .and_then(|tail| tail.strip_suffix(')')).and_then(|key| key.parse().ok())
-            .filter(|_: &K| entity.origin() == collection.origin()).ok_or(Failure::InvalidEndpoint)?;
-        Ok(Change::Removed(key))
-    }).collect::<Result<_, _>>()?;
-    Ok(ChangePage { changes, next })
+impl<T> UncheckedChangePage<T> {
+    /// The changes of a collection keyed by a single numeric entity key.
+    ///
+    /// # Errors
+    /// Rejects links that leave the selected workspace collection.
+    pub fn validate_for_collection<K: std::str::FromStr, E>(self, collection: &Url) -> Result<ChangePage<T, K>, Failure<E>> {
+        let next = checked_link(collection, &self.link.to_string()).ok_or(Failure::InvalidEndpoint)?;
+        let changes = self.value.into_iter().map(|entry| {
+            let id = match entry {
+                Entry::Updated(record) => return Ok(Change::Updated(record)),
+                Entry::Removed { id, removed: Removal { reason: RemovalReason::Changed | RemovalReason::Deleted } }
+                | Entry::Inactive { id, reason: RemovalReason::Changed | RemovalReason::Deleted } => id,
+            };
+            let entity = collection.join(&id).map_err(|_| Failure::InvalidEndpoint)?;
+            let key = entity.path().strip_prefix(collection.path()).and_then(|tail| tail.strip_prefix('('))
+                .and_then(|tail| tail.strip_suffix(')')).and_then(|key| key.parse().ok())
+                .filter(|_: &K| entity.origin() == collection.origin()).ok_or(Failure::InvalidEndpoint)?;
+            Ok(Change::Removed(key))
+        }).collect::<Result<_, _>>()?;
+        Ok(ChangePage { changes, next })
+    }
 }
 
 impl ServiceClient {
@@ -91,12 +91,10 @@ impl ServiceClient {
         observe_status: impl FnOnce(u16),
     ) -> Result<ChangePage<<O::Row as Projectable>::Projection, K>, Failure<O::Error>> {
         let collection = operation_url(&self.endpoint, operation)?;
-        let request = match previous {
-            None => self.http.get(query.apply(collection.clone())).header(PREFER, TRACK_CHANGES),
-            Some(link) => self.http.get(checked_link(&collection, link.0.as_str()).ok_or(Failure::InvalidEndpoint)?.0),
+        let (url, headers) = match previous {
+            None => (query.apply(collection.clone()), self.headers_preferring(TRACK_CHANGES)),
+            Some(link) => (checked_link(&collection, link.0.as_str()).ok_or(Failure::InvalidEndpoint)?.0, self.headers.clone()),
         };
-        let (status, body) = self.receive_response(request, observe_status).await?;
-        check_response::<O>(status, body.as_ref())?;
-        decode_changes(&collection, body.as_ref())
+        self.read::<O, UncheckedChangePage<_>>(url, &headers, observe_status).await?.validate_for_collection(&collection)
     }
 }
