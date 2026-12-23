@@ -955,6 +955,7 @@ object {name} {{
             ["ODataActionHandlers", "ODataComplex", "ODataEntity", "ODataRefusal"].map(|ty| self.runtime(ty));
         let exception = "_root_.org.apache.olingo.server.api.ODataApplicationException";
         let errors = self.runtime("ODataOperationErrors");
+        let clock = self.runtime("ErpWallClockInstantConversions");
         // Each reader is written only where an operation reads its kind of parameter, so none goes unused.
         let candidates = [
             ("boundKey(", "  private def boundKey[K](key: Option[K], parameter: String): K =
@@ -999,7 +1000,7 @@ trait {trait_name} extends {handler_base} {{
 
 /** Convert Olingo parameters to domain inputs and return the declared record or operation failure. */
 @_root_.scala.annotation.experimental
-final class {}Actions(handlers: {trait_name}, errors: {errors}) {{
+final class {}Actions(handlers: {trait_name}, errors: {errors}) extends {clock} {{
   import _root_.io.scalaland.chimney.dsl.*
 {imports}{registered}
 {methods}{readers}
@@ -1316,7 +1317,8 @@ mod tests {
             "trait TaskActionHandlers extends _root_.example.odata.ODataActionHandlers {",
             "  def close(`task`: _root_.example.TaskId, `note`: _root_.example.Note): _root_.zio.IO[_root_.example.Missing, _root_.example.Task[example.Issued]]",
             "  def read(`id`: _root_.example.TaskId, `draft`: _root_.example.Task): _root_.zio.IO[_root_.example.Missing, Vector[_root_.example.Note]]",
-            "final class TaskActions(handlers: TaskActionHandlers, errors: _root_.example.odata.ODataOperationErrors)",
+            "final class TaskActions(handlers: TaskActionHandlers, errors: _root_.example.odata.ODataOperationErrors) \
+                extends _root_.example.odata.ErpWallClockInstantConversions {",
             "  import _root_.example.db.TaskRepository.given",
             "def close(`task`: _root_.example.db.TaskEntity, `note`: _root_.org.apache.olingo.commons.api.data.ComplexValue): _root_.example.db.TaskEntity",
             "handlers.close(_root_.erp.Example.TaskId(boundKey(Option(`task`).flatMap(record => Option(record.getId())), \"task\")).transformInto[_root_.example.TaskId], readDraft[_root_.erp.Example.Note](`note`, \"note\").transformInto[_root_.example.Note])",
