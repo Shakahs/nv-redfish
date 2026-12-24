@@ -46,6 +46,7 @@ rust_library(
         "@cargo_workspace_crates//:bigdecimal",
         "@cargo_workspace_crates//:serde",
         "@cargo_workspace_crates//:serde_json",
+        "@cargo_workspace_crates//:serde_with",
     ],
 )
 

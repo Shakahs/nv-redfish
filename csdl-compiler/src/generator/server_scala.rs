@@ -55,6 +55,9 @@ struct ServedAction {
     conversions: BTreeSet<String>,
     handler: String,
     action: String,
+    /// The entry that serves the operation through the contract. An action taking a decoded JPA entity has none:
+    /// Exxcellent discovers it on that entity.
+    contract: Option<String>,
 }
 
 /// What a served operation answers.
@@ -693,8 +696,8 @@ object {name} {{
         self.service.types.iter().find(|(name, _)| name.to_string() == qualified).map(|(_, declared)| declared)
     }
 
-    /// The type and JavaBeans getter of an entity's single key.
-    fn key(&self, qualified: &str) -> Result<(String, String)> {
+    /// The type of an entity's single key.
+    fn key(&self, qualified: &str) -> Result<String> {
         let (properties, key) = self.entity(qualified)?;
         let [reference] = key.map(|key| key.property_ref.as_slice()).unwrap_or_default() else {
             return Err(Error::other(format!("{qualified} needs exactly one key property to bind an action")));
@@ -705,7 +708,7 @@ object {name} {{
         let PropertyAttrs::StructuralProperty(property) = &property.attrs else {
             return Err(Error::other(format!("key must be a structural field: {qualified}/{name}")));
         };
-        Ok((property.ptype.inner().to_string(), format!("get{}", variant_name(name))))
+        Ok(property.ptype.inner().to_string())
     }
 
     /// The handler's domain type for a scalar the request states, and the argument that carries `value`, the value Olingo
@@ -779,15 +782,18 @@ object {name} {{
         let mut parameters = Vec::new();
         let mut conversions = BTreeSet::new();
         let mut arguments = Vec::new();
+        let mut stated = Vec::new();
+        let mut decoded_entity = false;
         if let Some(bound) = &binding {
+            // The request's URL names the record. The handler reads it by this key under the caller's grants.
             let parameter = operation.parameters.first()
                 .ok_or_else(|| Error::other(format!("{name} has no binding parameter")))?.name.inner().inner();
-            let (key, getter) = self.key(bound)?;
-            let entity = self.persistence(bound)?.entity;
-            let (domain, argument) = self.scalar_argument(&key, &format!(
-                "boundKey(Option(`{parameter}`).flatMap(record => Option(record.{getter}())), \"{parameter}\")"))?;
+            let key = self.key(bound)?;
+            let boxed = self.boxed(&key)?;
+            let (domain, argument) = self.scalar_argument(&key, &format!("required[{boxed}](`{parameter}`, \"{parameter}\")"))?;
             handler_parameters.push(format!("`{parameter}`: {domain}"));
-            parameters.push(format!("`{parameter}`: _root_.{entity}"));
+            parameters.push(format!("`{parameter}`: {boxed} | Null"));
+            stated.push(format!("stated.readScalar[{boxed}](\"{parameter}\").orNull"));
             arguments.push(argument);
         }
         for parameter in operation.parameters.iter().skip(usize::from(binding.is_some())) {
@@ -802,12 +808,14 @@ object {name} {{
                 Some(ServiceType::Value(Type::ComplexType(_))) => {
                     let domain = self.domain(&ty)?;
                     handler_parameters.push(format!("`{field}`: {domain}"));
-                    parameters.push(format!("`{field}`: _root_.org.apache.olingo.commons.api.data.ComplexValue"));
+                    parameters.push(format!("`{field}`: _root_.org.apache.olingo.commons.api.data.ComplexValue | Null"));
+                    stated.push(format!("stated.readComplex(\"{field}\").orNull"));
                     arguments.push(self.read_as(&ty,
                         &format!("readDraft[{}](`{field}`, \"{field}\")", self.type_name(&ty)?), &domain)?);
                 }
                 Some(ServiceType::Entity(_)) if !function => {
                     // Exxcellent invokes an entity action with the decoded JPA aggregate.
+                    decoded_entity = true;
                     let record = self.persistence(&ty)?;
                     conversions.insert(record.conversions);
                     let domain = self.domain(&ty)?;
@@ -818,14 +826,17 @@ object {name} {{
                 Some(ServiceType::Entity(_)) => {
                     let domain = self.domain(&ty)?;
                     handler_parameters.push(format!("`{field}`: {domain}"));
-                    parameters.push(format!("`{field}`: _root_.org.apache.olingo.commons.api.data.Entity"));
+                    parameters.push(format!("`{field}`: _root_.org.apache.olingo.commons.api.data.Entity | Null"));
+                    stated.push(format!("stated.readRecord(\"{field}\").orNull"));
                     arguments.push(self.read_as(&ty,
                         &format!("readRecord[{}](`{field}`, \"{field}\")", self.type_name(&ty)?), &domain)?);
                 }
                 _ => {
-                    let (domain, argument) = self.scalar_argument(&ty, &format!("required(`{field}`, \"{field}\")"))?;
+                    let boxed = self.boxed(&ty)?;
+                    let (domain, argument) = self.scalar_argument(&ty, &format!("required[{boxed}](`{field}`, \"{field}\")"))?;
                     handler_parameters.push(format!("`{field}`: {domain}"));
-                    parameters.push(format!("`{field}`: {}", self.boxed(&ty)?));
+                    parameters.push(format!("`{field}`: {boxed} | Null"));
+                    stated.push(format!("stated.readScalar[{boxed}](\"{field}\").orNull"));
                     arguments.push(argument);
                 }
             }
@@ -848,28 +859,40 @@ object {name} {{
         let refusals = refusals.join(" | ");
         let complex = self.runtime("ODataComplex");
         let value = "_root_.org.apache.olingo.commons.api.data.ComplexValue";
-        let (answered, result, row) = match answer {
+        let (answered, result, row, kind) = match answer {
             ServedAnswer::Entity(Persistence { entity, stored, conversions: mapping }) => {
                 conversions.insert(mapping);
                 let row = format!("(record: _root_.{stored}) =>
       summon[_root_.io.scalaland.chimney.Transformer[_root_.{stored}, _root_.{entity}]].transform(record)");
-                (format!("_root_.{stored}"), format!("_root_.{entity}"), row)
+                (format!("_root_.{stored}"), format!("_root_.{entity}"), row, "RecordAnswer")
             }
             ServedAnswer::Complex { ty, contract } => {
                 let domain = self.domain(&ty)?;
                 (domain.clone(), value.to_owned(),
-                    format!("(record: {domain}) => summon[{complex}[{contract}]].writeComplex(record.transformInto[{contract}])"))
+                    format!("(record: {domain}) => summon[{complex}[{contract}]].writeComplex(record.transformInto[{contract}])"),
+                    "ComplexAnswer")
             }
             ServedAnswer::Complexes { ty, contract } => {
                 let domain = self.domain(&ty)?;
                 (format!("Vector[{domain}]"), format!("_root_.java.util.List[{value}]"),
                     format!("(records: Vector[{domain}]) => _root_.scala.jdk.javaapi.CollectionConverters.asJava(
-      records.map(record => summon[{complex}[{contract}]].writeComplex(record.transformInto[{contract}])))"))
+      records.map(record => summon[{complex}[{contract}]].writeComplex(record.transformInto[{contract}])))"),
+                    "ComplexCollectionAnswer")
             }
         };
         let method = handler_name(&name);
+        // A scope that names only some properties governs those properties, not the operation.
+        let alternatives = declared_permissions(restriction)?.into_iter().map(|(_, scopes)| {
+            let required = scopes.into_iter().filter(|(_, properties)| properties.is_none_or(|names| names.starts_with('*')))
+                .map(|(scope, _)| format!("\"{scope}\"")).collect::<Vec<_>>();
+            format!("List({})", required.join(", "))
+        }).collect::<Vec<_>>().join(", ");
+        let contract = (!decoded_entity).then(|| format!(
+            "    {}(\"{name}\", List({alternatives}))({} =>\n      {}.{kind}({method}({}))),\n",
+            self.runtime("ContractOperation"), if stated.is_empty() { "_" } else { "stated" }, self.runtime("OperationAnswer"), stated.join(", ")));
         Ok(Some(ServedAction {
             conversions,
+            contract,
             handler: format!("  def {method}({}): _root_.zio.IO[{refusals}, {answered}]\n", handler_parameters.join(", ")),
             action: format!("  def {method}({}): {result} =
     answer(handlers.{method}({}), {row}) {{
@@ -888,7 +911,7 @@ object {name} {{
         let name = resource.name().to_string();
         let mut converted = Vec::new();
         if let Some(bound) = &binding {
-            converted.push((Direction::Read, self.key(bound)?.0));
+            converted.push((Direction::Read, self.key(bound)?));
         }
         for parameter in operation.parameters.iter().skip(usize::from(binding.is_some())) {
             let ty = parameter.ptype.inner().to_string();
@@ -950,6 +973,16 @@ object {name} {{
         let imports = conversions.iter().map(|object| format!("  import _root_.{object}.given\n")).collect::<String>();
         let handlers = actions.iter().map(|action| action.handler.as_str()).collect::<String>();
         let methods = actions.iter().map(|action| action.action.as_str()).collect::<Vec<_>>().join("\n");
+        let entries = actions.iter().filter_map(|action| action.contract.as_deref()).collect::<String>();
+        let operation = self.runtime("ContractOperation");
+        let contract = if entries.is_empty() {
+            String::new()
+        } else {
+            format!("  /** The operations the service serves through the published contract. */
+  def contractOperations: List[{operation}] = List(
+{entries}  )
+")
+        };
         let trait_name = format!("{}ActionHandlers", variant_name(library));
         let [handler_base, complex, entity, refusal] =
             ["ODataActionHandlers", "ODataComplex", "ODataEntity", "ODataRefusal"].map(|ty| self.runtime(ty));
@@ -957,38 +990,34 @@ object {name} {{
         let errors = self.runtime("ODataOperationErrors");
         let clock = self.runtime("ErpWallClockInstantConversions");
         // Each reader is written only where an operation reads its kind of parameter, so none goes unused.
+        let required = "  private def required[V](value: V | Null, parameter: String): V =
+    if value == null then throw invalid(s\"The $parameter is required\") else value
+";
         let candidates = [
-            ("boundKey(", "  private def boundKey[K](key: Option[K], parameter: String): K =
-    key.getOrElse(throw invalid(s\"The $parameter key is required\"))
-".to_owned()),
-            ("required(", "  private def required[V](value: V, parameter: String): V =
-    Option(value).getOrElse(throw invalid(s\"The $parameter is required\"))
-".to_owned()),
             ("accepted(", "  private def accepted[V](read: _root_.io.scalaland.chimney.partial.Result[V]): V =
     read.asEither.fold(_ => throw invalid(read.asErrorPathMessageStrings.map(_._2).mkString(\"; \")), identity)
 ".to_owned()),
-            ("readRecord[", format!("  private def readRecord[R](value: _root_.org.apache.olingo.commons.api.data.Entity, parameter: String)
+            ("readRecord[", format!("  private def readRecord[R](value: _root_.org.apache.olingo.commons.api.data.Entity | Null, parameter: String)
       (using declared: {entity}[R]): R =
-    Option(value).toRight(s\"The $parameter is required\").flatMap(entity => declared.readValue(
-      _root_.org.apache.olingo.commons.api.data.Property(entity.getType, parameter,
-        _root_.org.apache.olingo.commons.api.data.ValueType.ENTITY, entity)))
+    val record = required(value, parameter)
+    declared.readValue(_root_.org.apache.olingo.commons.api.data.Property(record.getType, parameter,
+      _root_.org.apache.olingo.commons.api.data.ValueType.ENTITY, record))
       .fold(reason => throw invalid(reason), identity)
 ")),
-            ("readDraft[", format!("  private def readDraft[C](value: _root_.org.apache.olingo.commons.api.data.ComplexValue, parameter: String)
+            ("readDraft[", format!("  private def readDraft[C](value: _root_.org.apache.olingo.commons.api.data.ComplexValue | Null, parameter: String)
       (using declared: {complex}[C]): C =
-    Option(value).toRight(s\"The $parameter is required\").flatMap(declared.readComplex)
-      .fold(reason => throw invalid(reason), identity)
+    declared.readComplex(required(value, parameter)).fold(reason => throw invalid(reason), identity)
 ")),
         ];
         let used = candidates.iter().filter(|(call, _)| methods.contains(call))
             .map(|(_, reader)| reader.as_str()).collect::<Vec<_>>();
-        let readers = if used.is_empty() {
+        let readers = if used.is_empty() && !["required(", "required["].iter().any(|call| methods.contains(call)) {
             String::new()
         } else {
             format!("  private def invalid(reason: String): {exception} =
     new {exception}(reason, 400, _root_.java.util.Locale.ROOT, \"InvalidParameters\")
 
-{}", used.join("\n"))
+{required}{}", used.join("\n"))
         };
         Ok(format!("package {package} {{
 
@@ -1003,7 +1032,7 @@ trait {trait_name} extends {handler_base} {{
 final class {}Actions(handlers: {trait_name}, errors: {errors}) extends {clock} {{
   import _root_.io.scalaland.chimney.dsl.*
 {imports}{registered}
-{methods}{readers}
+{contract}{methods}{readers}
   private def answer[F <: Throwable, R, E](work: _root_.zio.IO[F, R], row: R => E)(describe: F => {refusal}): E =
     _root_.my.groupId.codec.BlockingShell.runWrite(work) match {{
       case Right(record) => row(record)
@@ -1237,6 +1266,10 @@ mod tests {
               <Parameter Name="note" Type="Example.Note" Nullable="false"/>
               <ReturnType Type="Example.Task" Nullable="false"/>
               <Annotation Term="Capabilities.OperationRestrictions"><Record>
+                <PropertyValue Property="Permissions"><Collection>
+                  <Record><PropertyValue Property="SchemeName" String="Session"/><PropertyValue Property="Scopes"><Collection>
+                    <Record><PropertyValue Property="Scope" String="EditTasks"/></Record></Collection></PropertyValue></Record>
+                </Collection></PropertyValue>
                 <PropertyValue Property="ErrorResponses"><Collection><Record>
                   <PropertyValue Property="StatusCode" String="404"/>
                   <Annotation Term="Core.Links"><Collection><Record>
@@ -1251,6 +1284,12 @@ mod tests {
               <Parameter Name="draft" Type="Example.Task" Nullable="false"/>
               <ReturnType Type="Collection(Example.Note)" Nullable="false"/>
               <Annotation Term="Capabilities.OperationRestrictions"><Record>
+                <PropertyValue Property="Permissions"><Collection>
+                  <Record><PropertyValue Property="SchemeName" String="Session"/><PropertyValue Property="Scopes"><Collection>
+                    <Record><PropertyValue Property="Scope" String="ReadTasks"/></Record></Collection></PropertyValue></Record>
+                  <Record><PropertyValue Property="SchemeName" String="Session"/><PropertyValue Property="Scopes"><Collection>
+                    <Record><PropertyValue Property="Scope" String="EditTasks"/></Record></Collection></PropertyValue></Record>
+                </Collection></PropertyValue>
                 <PropertyValue Property="ErrorResponses"><Collection><Record>
                   <PropertyValue Property="StatusCode" String="404"/>
                   <Annotation Term="Core.Links"><Collection><Record>
@@ -1302,7 +1341,8 @@ mod tests {
             .replace("FunctionImport", "ActionImport")
             .replace("Function=\"Example.Read\"", "Action=\"Example.Read\"");
         let source = served_from(&action, registry()).expect("the action with an entity argument generates");
-        assert!(source.contains("def read(`id`: java.lang.Long, `draft`: _root_.example.db.TaskEntity)"), "{source}");
+        assert!(source.contains("def read(`id`: java.lang.Long | Null, `draft`: _root_.example.db.TaskEntity)"), "{source}");
+        assert!(!source.contains("ContractOperation(\"Read\""), "Exxcellent serves the action from its entity\n{source}");
         assert!(source.contains("required(`draft`, \"draft\").transformInto[_root_.example.Task]"), "{source}");
         assert!(!source.contains("private def readRecord["), "{source}");
         assert!(!source.contains("private given `read Example.Task`"), "{source}");
@@ -1320,14 +1360,18 @@ mod tests {
             "final class TaskActions(handlers: TaskActionHandlers, errors: _root_.example.odata.ODataOperationErrors) \
                 extends _root_.example.odata.ErpWallClockInstantConversions {",
             "  import _root_.example.db.TaskRepository.given",
-            "def close(`task`: _root_.example.db.TaskEntity, `note`: _root_.org.apache.olingo.commons.api.data.ComplexValue): _root_.example.db.TaskEntity",
-            "handlers.close(_root_.erp.Example.TaskId(boundKey(Option(`task`).flatMap(record => Option(record.getId())), \"task\")).transformInto[_root_.example.TaskId], readDraft[_root_.erp.Example.Note](`note`, \"note\").transformInto[_root_.example.Note])",
+            "def close(`task`: java.lang.Long | Null, `note`: _root_.org.apache.olingo.commons.api.data.ComplexValue | Null): _root_.example.db.TaskEntity",
+            "_root_.example.odata.ContractOperation(\"Close\", List(List(\"EditTasks\")))(stated =>",
+            "_root_.example.odata.OperationAnswer.RecordAnswer(close(stated.readScalar[java.lang.Long](\"task\").orNull, stated.readComplex(\"note\").orNull))",
+            "_root_.example.odata.ContractOperation(\"Read\", List(List(\"ReadTasks\"), List(\"EditTasks\")))(stated =>",
+            "_root_.example.odata.OperationAnswer.ComplexCollectionAnswer(read(stated.readScalar[java.lang.Long](\"id\").orNull, stated.readRecord(\"draft\").orNull))",
+            "handlers.close(_root_.erp.Example.TaskId(required[java.lang.Long](`task`, \"task\")).transformInto[_root_.example.TaskId], readDraft[_root_.erp.Example.Note](`note`, \"note\").transformInto[_root_.example.Note])",
             "case failure: _root_.example.Missing => _root_.erp.task.operations.Close.describeFailure(_root_.erp.task.operations.Close.Failure.Http404Missing(failure.transformInto[_root_.erp.Example.Missing]))",
-            "def read(`id`: java.lang.Long, `draft`: _root_.org.apache.olingo.commons.api.data.Entity)",
+            "def read(`id`: java.lang.Long | Null, `draft`: _root_.org.apache.olingo.commons.api.data.Entity | Null)",
             "new _root_.org.apache.olingo.jpa.exception.ODataErrorException(",
             "errors.describeFailure(refused.status, code, failure.getMessage, term, refused.value), _root_.java.util.Locale.ROOT)",
             "): _root_.java.util.List[_root_.org.apache.olingo.commons.api.data.ComplexValue] =",
-            "handlers.read(_root_.erp.Example.TaskId(required(`id`, \"id\")).transformInto[_root_.example.TaskId], readRecord[_root_.erp.Example.Task](`draft`, \"draft\").transformInto[_root_.example.Task])",
+            "handlers.read(_root_.erp.Example.TaskId(required[java.lang.Long](`id`, \"id\")).transformInto[_root_.example.TaskId], readRecord[_root_.erp.Example.Task](`draft`, \"draft\").transformInto[_root_.example.Task])",
             "summon[_root_.example.odata.ODataComplex[_root_.erp.Example.Note]].writeComplex(record.transformInto[_root_.erp.Example.Note])",
             "private def required[V]",
             "private def readRecord[R]",
@@ -1381,7 +1425,7 @@ mod tests {
             format!("`read Example.TaskId`: {partial}[_root_.erp.Example.TaskId, _root_.example.TaskId] = {partial}(stated => \
                 _root_.io.scalaland.chimney.partial.Result.fromEitherString(_root_.example.TaskId.parse(stated.value)))"),
             format!("`read Example.Task`: {partial}[_root_.erp.Example.Task, _root_.example.Task] = {partial}.derive["),
-            "accepted(_root_.erp.Example.TaskId(required(`id`, \"id\")).transformIntoPartial[_root_.example.TaskId])".to_owned(),
+            "accepted(_root_.erp.Example.TaskId(required[java.lang.Long](`id`, \"id\")).transformIntoPartial[_root_.example.TaskId])".to_owned(),
             "accepted(readRecord[_root_.erp.Example.Task](`draft`, \"draft\").transformIntoPartial[_root_.example.Task])".to_owned(),
             "readDraft[_root_.erp.Example.Note](`note`, \"note\").transformInto[_root_.example.Note]".to_owned(),
             "private def accepted[V]".to_owned(),

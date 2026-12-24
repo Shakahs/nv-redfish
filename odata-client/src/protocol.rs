@@ -121,6 +121,8 @@ impl<T: Serialize> Serialize for FieldChange<T> {
 pub trait KeyedEntity: Projectable {
     type Key: Serialize;
     const KEY_PROPERTIES: KeyProperties;
+    /// The key a returned row carries, unless the request left a key property out.
+    fn read_key(row: &Self::Projection) -> Option<Self::Key>;
 }
 
 pub trait Projectable {
@@ -169,6 +171,17 @@ pub fn read_decimal<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<bigd
         Value::String(text) => text.parse().map_err(D::Error::custom),
         other => Err(D::Error::custom(format!("Expected a decimal, found {other}"))),
     }
+}
+
+/// Decode an `Edm.Binary` from the URL-safe alphabet the protocol names or the standard one Olingo writes.
+///
+/// # Errors
+/// Returns a Serde error when the value is not a string of base64.
+pub fn read_binary<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Vec<u8>, D::Error> {
+    use serde::{Deserialize, de::IntoDeserializer};
+    use serde_with::{DeserializeAs, base64::{Base64, UrlSafe}};
+    let text = String::deserialize(decoder)?.replace('+', "-").replace('/', "_");
+    <Base64<UrlSafe> as DeserializeAs<'_, Vec<u8>>>::deserialize_as(text.into_deserializer())
 }
 
 /// Decode a requested field that the service declares non-nullable.

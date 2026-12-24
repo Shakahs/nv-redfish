@@ -16,6 +16,9 @@ use odata_url_symbols::{
     FILTER_TRANSFORMATION, GROUPBY, MAX, MIN, ORDERBY, SELECT, SKIP, SUM, TOP, WITH,
 };
 
+/// OData has no standard method for counting the records that hold a value for a property. The service announces this one.
+const COUNT_RECORDED_VALUES: &str = "ERP.count";
+
 /// The order `$orderby` puts a property's values in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SortDirection {
@@ -288,7 +291,7 @@ impl Measure {
         let expression = match self {
             Self::Records => COUNT.to_owned(),
             Self::Property { path, method } => match method {
-                AggregateMethod::Count => format!("{path}/{COUNT}"),
+                AggregateMethod::Count => format!("{path} {WITH} {COUNT_RECORDED_VALUES}"),
                 AggregateMethod::DistinctCount => format!("{path} {WITH} {COUNTDISTINCT}"),
                 AggregateMethod::Sum => format!("{path} {WITH} {SUM}"),
                 AggregateMethod::Min => format!("{path} {WITH} {MIN}"),

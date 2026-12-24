@@ -503,7 +503,8 @@ impl Module<'_> {
     }
 
     fn binary_codec() -> TokenStream {
-        quote!(#[serde(with = "serde_with::As::<serde_with::base64::Base64<serde_with::base64::UrlSafe>>")])
+        quote!(#[serde(serialize_with = "serde_with::As::<serde_with::base64::Base64<serde_with::base64::UrlSafe>>::serialize",
+            deserialize_with = "::odata_protocol::read_binary")])
     }
 
     fn declare_field(name: StructFieldName<'_>, ty: &TypeName, field: TokenStream, optional: bool) -> TokenStream {
@@ -738,6 +739,7 @@ impl Module<'_> {
                 let record = self.record(service, qualified, &name, &properties)?;
                 let mut key_fields = TokenStream::new();
                 let mut key_properties = TokenStream::new();
+                let mut key_values = TokenStream::new();
                 if let Some(key) = key {
                     for reference in &key.property_ref {
                         let path = reference.name.inner().inner();
@@ -746,6 +748,8 @@ impl Module<'_> {
                         let mut property = properties.iter().map(|(_, property)| *property)
                             .find(|property| property.name.inner().inner() == first)
                             .ok_or_else(|| Error::other(format!("unknown key field {qualified}/{path}")))?;
+                        let holder = StructFieldName::new_property(&property.name);
+                        let mut read = quote!(let ::odata_protocol::Projected::Value(value) = &row.#holder else { return None };);
                         for part in parts {
                             let related = match &property.attrs {
                                 PropertyAttrs::StructuralProperty(property) => property.ptype.inner(),
@@ -758,6 +762,8 @@ impl Module<'_> {
                             };
                             property = fields.iter().find(|property| property.name.inner().inner() == part)
                                 .ok_or_else(|| Error::other(format!("unknown key field {qualified}/{path}")))?;
+                            let nested = StructFieldName::new_property(&property.name);
+                            read.extend(quote!(let ::odata_protocol::Projected::Value(value) = &value.#nested else { return None };));
                         }
                         let PropertyAttrs::StructuralProperty(property) = &property.attrs else {
                             return Err(Error::other(format!("key must end at a structural field: {qualified}/{path}")));
@@ -770,6 +776,7 @@ impl Module<'_> {
                         let aliased = reference.alias.is_some();
                         key_fields.extend(quote!(#[serde(rename = #wire)] pub #field: #value,));
                         key_properties.extend(quote!((#wire, #literal, #aliased),));
+                        key_values.extend(quote!(#field: { #read value.clone() },));
                     }
                 }
                 if key_fields.is_empty() {
@@ -787,6 +794,9 @@ impl Module<'_> {
                         impl ::odata_protocol::KeyedEntity for #name {
                             type Key = #key;
                             const KEY_PROPERTIES: &'static [(&'static str, ::odata_protocol::Literal, bool)] = &[#key_properties];
+                            fn read_key(row: &Self::Projection) -> Option<Self::Key> {
+                                Some(#key { #key_values })
+                            }
                         }
                     }
                 }
