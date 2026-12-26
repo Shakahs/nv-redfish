@@ -393,31 +393,43 @@ impl Generator<'_> {
             return Err(Error::other(format!("{qualified} is no complex type")));
         };
         let mut kind = String::new();
+        // Each property other than the kind, and whether it is a collection the contract requires.
         let mut properties = Vec::new();
         for property in &record.properties {
             let name = property.name.inner().inner().as_str();
             match &property.attrs {
                 PropertyAttrs::StructuralProperty(stated) if name == KIND => kind = self.type_name(&stated.ptype.inner().to_string())?,
-                _ => properties.push(name),
+                PropertyAttrs::StructuralProperty(stated) => properties.push((name,
+                    matches!(stated.ptype, OneOrCollection::Collection(_))
+                        && !flag(&stated.annotations, &self.libraries.optional_collection))),
+                PropertyAttrs::NavigationProperty(_) => properties.push((name, false)),
             }
         }
         let mut cases = String::new();
         for (member, case) in &entry.cases {
             let (constant, scala) = (format!("{kind}.`{}`", variant_name(member)), &case.scala);
-            let foreign = properties.iter().filter(|name| !case.properties.contains(**name)).collect::<Vec<_>>();
+            let foreign = properties.iter().filter(|(name, _)| !case.properties.contains(*name)).collect::<Vec<_>>();
+            // Another kind's data is absent. A collection the contract requires holds nothing instead.
+            let unheld = |required: bool| if required { "Vector.empty" } else { "None" };
             let _ = match (direction, scala.strip_suffix(".type")) {
                 (Direction::Write, Some(value)) => {
-                    let absent = foreign.iter().map(|name| format!(", `{name}` = None")).collect::<String>();
+                    let absent = foreign.iter().map(|(name, required)| format!(", `{name}` = {}", unheld(*required)))
+                        .collect::<String>();
                     writeln!(cases, "    case _root_.{value} => {contract}(`{KIND}` = {constant}{absent})")
                 }
                 (Direction::Write, None) => {
-                    let absent = foreign.iter().map(|name| format!(".withFieldConst(_.`{name}`, None)")).collect::<String>();
+                    let absent = foreign.iter()
+                        .map(|(name, required)| format!(".withFieldConst(_.`{name}`, {})", unheld(*required)))
+                        .collect::<String>();
                     writeln!(cases, "    case value: _root_.{scala} => value.into[{contract}].disableNonAnyValWrappers.withFieldConst(_.`{KIND}`, {constant}){absent}.transform")
                 }
                 (Direction::Read, value) => {
                     let result = "_root_.io.scalaland.chimney.partial.Result";
-                    let foreign = foreign.iter().map(|name| format!("stated.`{name}`.map(_ => \"{name}\")"))
-                        .collect::<Vec<_>>().join(", ");
+                    let foreign = foreign.iter().map(|(name, required)| if *required {
+                        format!("Option.when(stated.`{name}`.nonEmpty)(\"{name}\")")
+                    } else {
+                        format!("stated.`{name}`.map(_ => \"{name}\")")
+                    }).collect::<Vec<_>>().join(", ");
                     let read = value.map_or_else(|| format!("stated.intoPartial[_root_.{scala}].disableNonAnyValWrappers.transform"),
                         |value| format!("{result}.fromValue(_root_.{value})"));
                     writeln!(cases, "    case {constant} => List[Option[String]]({foreign}).flatten.headOption
