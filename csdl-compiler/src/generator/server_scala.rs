@@ -34,25 +34,20 @@ struct Field<'a> {
 pub struct ScalaRegistry {
     /// The Scala type of each CSDL type, by the CSDL type's qualified name.
     types: BTreeMap<String, ScalaType>,
-    /// How each entity type that an operation takes or answers is stored, by its qualified name.
+    /// How each entity type that an operation takes or answers maps to a managed JPA entity.
     records: BTreeMap<String, Persistence>,
 }
 
-/// How the server stores an entity type.
+/// The managed JPA entity for one CSDL entity type.
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Persistence {
     /// The JPA entity class.
     entity: String,
-    /// The domain record a stored row reads as.
-    stored: String,
-    /// The object whose givens convert between the stored record and the JPA entity.
-    conversions: String,
 }
 
 /// One operation's domain handler declaration and its typed OData entry point.
 struct ServedAction {
-    conversions: BTreeSet<String>,
     handler: String,
     action: String,
     /// The entry that serves the operation through the contract. An action taking a decoded JPA entity has none:
@@ -62,7 +57,7 @@ struct ServedAction {
 
 /// What a served operation answers.
 enum ServedAnswer {
-    /// The stored record of an entity type, answered as its JPA entity.
+    /// The registered JPA entity type.
     Entity(Persistence),
     /// One complex value, answered as Olingo's complex value.
     Complex { ty: String, contract: String },
@@ -76,13 +71,18 @@ fn handler_name(action: &str) -> String {
     letters.next().map_or_else(String::new, |first| first.to_lowercase().chain(letters).collect())
 }
 
+/// The registry and Scala library metadata may already spell an absolute reference with `_root_`.
+fn root_qualified_name(name: &str) -> String {
+    format!("_root_.{}", name.trim_start_matches("_root_."))
+}
+
 struct Generator<'a> {
     service: &'a ODataService<'a>,
     libraries: &'a Libraries,
     sessions: BTreeSet<&'a str>,
     /// The Scala type of each CSDL type, by the CSDL type's qualified name.
     registry: &'a BTreeMap<String, ScalaType>,
-    /// How each entity type is stored, by its qualified name.
+    /// How each entity type maps to a managed JPA entity, by its qualified name.
     records: &'a BTreeMap<String, Persistence>,
 }
 
@@ -119,6 +119,9 @@ struct KindCase {
     /// The properties that hold this kind's data, named as the case's fields. The others are absent.
     #[serde(default)]
     properties: BTreeSet<String>,
+    /// The properties holding data the case itself may leave absent.
+    #[serde(default)]
+    optional: BTreeSet<String>,
 }
 
 /// The property that names which kind a complex type holds.
@@ -154,6 +157,11 @@ fn check_cases(service: &ODataService<'_>, name: &str, declared: &ServiceType<'_
     }
     if entry.cases.values().flat_map(|case| &case.properties).map(String::as_str).collect::<BTreeSet<_>>() != held {
         return Err(Error::other(format!("the cases of {name} do not hold exactly its other properties")));
+    }
+    for case in entry.cases.values() {
+        if !case.optional.is_subset(&case.properties) {
+            return Err(Error::other(format!("the optional properties of {name} are not data of its cases")));
+        }
     }
     Ok(())
 }
@@ -244,20 +252,9 @@ fn session_schemes<'a>(service: &'a ODataService<'a>) -> Result<BTreeSet<&'a str
     Ok(sessions)
 }
 
-/// The conversion of an open enumeration's value where a property may be absent. Every member is matched by name, so the
-/// Scala compiler refuses a member either side lacks; only a value the domain's library does not recognize is absent.
-fn open_enum_conversion(qualified: &str, codes: &EnumType, domain: &str, contract: &str) -> String {
-    let cases = codes.members.iter().map(|member| {
-        let member = member.name.to_string();
-        format!("    case {domain}.`{member}` => Some({contract}.`{}`)\n", variant_name(&member))
-    }).collect::<String>();
-    format!("  private given `write {qualified}`: _root_.io.scalaland.chimney.Transformer[Option[{domain}], Option[{contract}]] = _.flatMap {{\n\
-        {cases}    case _: {domain}.`$Unknown` => None\n  }}\n")
-}
-
 impl Generator<'_> {
     fn runtime(&self, name: &str) -> String {
-        format!("_root_.{}.{name}", self.libraries.scala_runtime)
+        root_qualified_name(&format!("{}.{name}", self.libraries.scala_runtime))
     }
 
     fn type_name(&self, qualified: &str) -> Result<String> {
@@ -268,15 +265,87 @@ impl Generator<'_> {
             return Err(Error::other(format!("unassigned type {qualified}")));
         }
         if let Some(entry) = self.registry.get(qualified).filter(|entry| entry.held) {
-            return Ok(format!("_root_.{}", entry.scala));
+            return Ok(root_qualified_name(&entry.scala));
         }
-        Ok(format!("_root_.{}.{qualified}", self.libraries.scala_package))
+        Ok(root_qualified_name(&format!("{}.{qualified}", self.libraries.scala_package)))
     }
 
     /// The Scala domain type the registry names for a CSDL type.
     fn domain(&self, qualified: &str) -> Result<String> {
-        self.registry.get(qualified).map(|entry| format!("_root_.{}", entry.scala))
+        self.registry.get(qualified).map(|entry| root_qualified_name(&entry.scala))
             .ok_or_else(|| Error::other(format!("{qualified} is not in the Scala registry")))
+    }
+
+    /// The Scala domain type of a property's item type.
+    fn item_domain(&self, ty: &TypeName) -> Result<String> {
+        let item_type = ty.inner().to_string();
+        if item_type.starts_with("Edm.") { primitive(&item_type).map(ToOwned::to_owned) } else { self.domain(&item_type) }
+    }
+
+    /// Whether the type is an open enumeration, whose domain library may hold a member the contract does not declare.
+    fn open_enum(&self, qualified: &str) -> Option<&EnumType> {
+        match self.declared(qualified) {
+            Some(ServiceType::Value(Type::EnumType(codes))) if flag(&codes.annotations, &self.libraries.open_enum) => Some(codes),
+            _ => None,
+        }
+    }
+
+    /// Write an open enumeration where its property may be absent: a member the contract does not declare is left out.
+    fn open_enum_write(&self, qualified: &str, value: &str) -> Result<String> {
+        let Some(codes) = self.open_enum(qualified) else {
+            return Err(Error::other(format!("{qualified} is no open enumeration")));
+        };
+        let domain = self.domain(qualified)?;
+        let contract = self.type_name(qualified)?;
+        let cases = codes.members.iter().map(|member| {
+            let member = member.name.to_string();
+            format!("      case {domain}.`{}` => Some({contract}.`{member}`)\n", variant_name(&member))
+        }).collect::<String>();
+        Ok(format!("({value}) match {{\n{cases}      case _: {domain}.`$Unknown` => None\n    }}"))
+    }
+
+    /// The contract conversion of one collection item and the Scala type that item converts to.
+    fn read_collection(&self, ty: &TypeName, annotations: &[Annotation]) -> Result<(String, String)> {
+        let item_type = ty.inner().to_string();
+        let item_domain = self.item_domain(ty)?;
+        let item = if flag(annotations, &self.libraries.sparse) {
+            format!("value.fold[Either[String, Option[{item_domain}]]](Right(None))(item => ({}).map(Some(_)))",
+                self.read_value(&item_type, "item")?)
+        } else { self.read_value(&item_type, "item")? };
+        let converted = if flag(annotations, &self.libraries.sparse) { format!("Option[{item_domain}]") } else { item_domain };
+        Ok((converted, item))
+    }
+
+    fn read_sequence(converted: &str, item: &str, source: &str) -> String {
+        format!("{source}.foldLeft(Right(List.empty): Either[String, List[{converted}]]) {{ (values, item) =>\n        for {{ accumulated <- values\n              converted <- {item} }} yield accumulated :+ converted\n      }}")
+    }
+
+    /// The contract conversion of one collection item, and whether it is an open enumeration left out when it has no
+    /// declared member.
+    fn write_collection_item(&self, ty: &TypeName, annotations: &[Annotation]) -> Result<(bool, String)> {
+        let item_type = ty.inner().to_string();
+        let open = self.open_enum(&item_type).is_some();
+        if flag(annotations, &self.libraries.sparse) {
+            let item = if open {
+                format!("item.flatMap(value => {})", self.open_enum_write(&item_type, "value")?)
+            } else {
+                format!("item.map(value => {})", self.write_value(&item_type, "value")?)
+            };
+            Ok((open, item))
+        } else {
+            let item = if open { self.open_enum_write(&item_type, "item")? } else { self.write_value(&item_type, "item")? };
+            Ok((open, item))
+        }
+    }
+
+    /// The contract conversion of a collection from `source`.
+    fn write_collection_values(&self, ty: &TypeName, annotations: &[Annotation], source: &str) -> Result<String> {
+        let (open, item) = self.write_collection_item(ty, annotations)?;
+        if open && !flag(annotations, &self.libraries.sparse) {
+            Ok(format!("{source}.flatMap(item => {item}).toVector"))
+        } else {
+            Ok(format!("{source}.map(item => {item}).toVector"))
+        }
     }
 
     /// Every type a conversion of `root` reaches through properties, `root` included.
@@ -302,148 +371,384 @@ impl Generator<'_> {
         Ok(())
     }
 
-    /// Whether reading a type can refuse the stated value, because the type or one it reaches parses it
-    /// or states data of another kind.
-    fn parses(&self, qualified: &str) -> Result<bool> {
-        let mut reached = BTreeSet::new();
-        self.reach(qualified, &mut reached)?;
-        Ok(reached.iter().any(|ty| self.registry.get(ty).is_some_and(|entry| entry.parse.is_some() || !entry.cases.is_empty())))
-    }
-
-    /// The conversion of a stated value into the registered domain type, refusing what the domain refuses.
-    fn read_as(&self, qualified: &str, stated: &str, domain: &str) -> Result<String> {
-        Ok(if self.parses(qualified)? {
-            format!("accepted({stated}.transformIntoPartial[{domain}])")
-        } else {
-            format!("{stated}.transformInto[{domain}]")
-        })
-    }
-
-    /// The conversion of one registered type in one direction, declared in a library's actions.
-    fn conversion(&self, qualified: &str, direction: Direction) -> Result<String> {
-        let transformer = "_root_.io.scalaland.chimney.Transformer";
+    // [impl -> req~eliminate-chimney~1, req~compile-odata-with-nv-redfish~3, dsn~register-scala-domain-types~3]
+    /// Read one stated CSDL value through its registered domain type and functions.
+    fn read_value(&self, qualified: &str, stated: &str) -> Result<String> {
+        if qualified.starts_with("Edm.") {
+            return Ok(format!("Right({stated})"));
+        }
+        let entry = self.registry.get(qualified).ok_or_else(|| Error::other(format!("{qualified} is not in the Scala registry")))?;
         let (domain, contract) = (self.domain(qualified)?, self.type_name(qualified)?);
-        let (from, to) = match direction {
-            Direction::Read => (&contract, &domain),
-            Direction::Write => (&domain, &contract),
-        };
-        let name = match direction { Direction::Read => "read", Direction::Write => "write" };
-        // A refined domain value converts through the domain's own function for the direction.
-        let entry = &self.registry[qualified];
-        let partial = "_root_.io.scalaland.chimney.PartialTransformer";
-        if let (Direction::Read, None, Some(function)) = (direction, &entry.record, &entry.parse) {
-            return Ok(format!("  private given `{name} {qualified}`: {partial}[{from}, {to}] = {partial}(stated => \
-                _root_.io.scalaland.chimney.partial.Result.fromEitherString(_root_.{function}(stated.value)))\n"));
+        if entry.held {
+            return Ok(format!("Right({stated})"));
         }
-        let refusable = direction == Direction::Read && self.parses(qualified)?;
-        if !entry.cases.is_empty() {
-            return self.cased_conversion(qualified, entry, direction);
-        }
-        if let Some(record) = &entry.record {
-            if refusable {
-                let result = "_root_.io.scalaland.chimney.partial.Result";
-                let converted = match (&entry.parse, &entry.read) {
-                    (Some(parse), _) => format!("flatMap(value => {result}.fromEitherString(_root_.{parse}(value)))"),
-                    (None, Some(read)) => format!("map(value => _root_.{read}(value))"),
-                    (None, None) => return Err(Error::other(format!("the Scala registry gives {qualified} no {name} function"))),
+        match self.declared(qualified) {
+            Some(ServiceType::Value(Type::TypeDefinition(_))) => {
+                let value = format!("{stated}.value");
+                if let Some(parse) = &entry.parse {
+                    Ok(format!("{}({value})", root_qualified_name(parse)))
+                } else if let Some(read) = &entry.read {
+                    Ok(format!("Right({}({value}))", root_qualified_name(read)))
+                } else if entry.refined() {
+                    Err(Error::other(format!("the Scala registry gives {qualified} no read function")))
+                } else {
+                    Ok(format!("Right({domain}({value}))"))
+                }
+            }
+            Some(ServiceType::Value(Type::EnumType(codes))) => {
+                let cases = codes.members.iter().map(|member| {
+                    let member = member.name.to_string();
+                    format!("      case {contract}.`{member}` => Right({domain}.`{}`)\n", variant_name(&member))
+                }).collect::<String>();
+                Ok(format!("({stated}) match {{\n{cases}    }}"))
+            }
+            Some(ServiceType::Value(Type::ComplexType(record))) => {
+                if !entry.cases.is_empty() {
+                    return self.read_cases(qualified, entry, &domain, record, stated);
+                }
+                let target = entry.record.as_deref().unwrap_or(&domain);
+                let fields = self.read_properties(&record.properties, stated)?;
+                let constructed = format!("{}({})", root_qualified_name(target), fields.0);
+                let expression = match fields.1 {
+                    Some(for_body) => for_body(constructed),
+                    None => format!("Right({constructed})"),
                 };
-                return Ok(format!("  private given `{name} {qualified}`: {partial}[{from}, {to}] = {partial}(stated => \
-                    stated.intoPartial[_root_.{record}].transform.{converted})\n"));
+                let expression = if let Some(parse) = &entry.parse {
+                    format!("({expression}).flatMap(value => {}(value))", root_qualified_name(parse))
+                } else if let Some(read) = &entry.read {
+                    format!("({expression}).map(value => {}(value))", root_qualified_name(read))
+                } else if entry.record.is_some() {
+                    return Err(Error::other(format!("the Scala registry gives {qualified} no read function")));
+                } else {
+                    expression
+                };
+                Ok(expression)
             }
-            let function = match direction { Direction::Read => &entry.read, Direction::Write => &entry.write }.as_ref()
-                .ok_or_else(|| Error::other(format!("the Scala registry gives {qualified} no {name} function")))?;
-            let body = match direction {
-                Direction::Read => format!("stated => _root_.{function}(stated.into[_root_.{record}].transform)"),
-                Direction::Write => format!("value => _root_.{function}(value).into[{contract}].transform"),
-            };
-            return Ok(format!("  private given `{name} {qualified}`: {transformer}[{from}, {to}] = {body}\n"));
-        }
-        if entry.refined() {
-            let function = match direction {
-                Direction::Read => &entry.read,
-                Direction::Write => &entry.write,
-            };
-            let function = function.as_ref()
-                .ok_or_else(|| Error::other(format!("the Scala registry gives {qualified} no {name} function")))?;
-            let body = match direction {
-                Direction::Read => format!("stated => _root_.{function}(stated.value)"),
-                Direction::Write => format!("value => {contract}(_root_.{function}(value))"),
-            };
-            return Ok(format!("  private given `{name} {qualified}`: {transformer}[{from}, {to}] = {body}\n"));
-        }
-        if let (Direction::Write, Some(ServiceType::Value(Type::EnumType(codes)))) = (direction, self.declared(qualified)) {
-            if flag(&codes.annotations, &self.libraries.open_enum) {
-                return Ok(open_enum_conversion(qualified, codes, &domain, &contract));
+            Some(ServiceType::Entity(entity)) => {
+                let properties = entity.properties.iter().filter(|property| matches!(&property.attrs, PropertyAttrs::StructuralProperty(_)));
+                let fields = self.read_properties(properties, stated)?;
+                let constructed = format!("{}({})", root_qualified_name(&domain), fields.0);
+                Ok(match fields.1 {
+                    Some(wrap) => wrap(constructed),
+                    None => format!("Right({constructed})"),
+                })
             }
+            _ => Err(Error::other(format!("{qualified} is not a readable CSDL value"))),
         }
-        if refusable {
-            return Ok(format!("  private given `{name} {qualified}`: {partial}[{from}, {to}] = {partial}.derive[{from}, {to}]\n"));
-        }
-        Ok(format!("  private given `{name} {qualified}`: {transformer}[{from}, {to}] = {transformer}.derive[{from}, {to}]\n"))
     }
 
-    /// The conversion of a complex type whose `kind` names the case of the domain type it holds. A stated value holding
-    /// another kind's data is refused.
-    ///
-    /// Chimney unwraps a type of one value before it reaches an absent-capable property, which would pass over that
-    /// type's registered conversion, so a case converts without unwrapping.
-    fn cased_conversion(&self, qualified: &str, entry: &ScalaType, direction: Direction) -> Result<String> {
-        let (domain, contract) = (self.domain(qualified)?, self.type_name(qualified)?);
-        let Some(ServiceType::Value(Type::ComplexType(record))) = self.declared(qualified) else {
-            return Err(Error::other(format!("{qualified} is no complex type")));
+    // [impl -> req~eliminate-chimney~1, req~compile-odata-with-nv-redfish~3, dsn~register-scala-domain-types~3]
+    /// Write one registered domain value in the published CSDL shape.
+    fn write_value(&self, qualified: &str, value: &str) -> Result<String> {
+        if qualified.starts_with("Edm.") {
+            return Ok(value.to_owned());
+        }
+        let entry = self.registry.get(qualified).ok_or_else(|| Error::other(format!("{qualified} is not in the Scala registry")))?;
+        let contract = self.type_name(qualified)?;
+        if entry.held {
+            return Ok(value.to_owned());
+        }
+        match self.declared(qualified) {
+            Some(ServiceType::Value(Type::TypeDefinition(_))) => {
+                let stated = if let Some(write) = &entry.write {
+                    format!("{}({value})", root_qualified_name(write))
+                } else if entry.refined() {
+                    return Err(Error::other(format!("the Scala registry gives {qualified} no write function")));
+                } else {
+                    format!("{value}.value")
+                };
+                Ok(format!("{contract}({stated})"))
+            }
+            Some(ServiceType::Value(Type::EnumType(codes))) => {
+                if flag(&codes.annotations, &self.libraries.open_enum) {
+                    return Err(Error::other(format!(
+                        "the open enumeration {qualified} is written only where its property may be absent")));
+                }
+                let domain = self.domain(qualified)?;
+                let cases = codes.members.iter().map(|member| {
+                    let member = member.name.to_string();
+                    format!("      case {domain}.`{}` => {contract}.`{member}`\n", variant_name(&member))
+                }).collect::<String>();
+                Ok(format!("({value}) match {{\n{cases}    }}"))
+            }
+            Some(ServiceType::Value(Type::ComplexType(record))) => {
+                if !entry.cases.is_empty() {
+                    return self.write_cases(qualified, entry, &contract, record, value);
+                }
+                let source = if let Some(write) = &entry.write {
+                    format!("{}({value})", root_qualified_name(write))
+                } else if entry.record.is_some() {
+                    return Err(Error::other(format!("the Scala registry gives {qualified} no write function")));
+                } else {
+                    value.to_owned()
+                };
+                let fields = self.write_properties(&record.properties, &source)?;
+                Ok(format!("{}({fields})", root_qualified_name(&contract)))
+            }
+            _ => Err(Error::other(format!("{qualified} is not a writable CSDL value"))),
+        }
+    }
+
+    fn read_properties<'p>(&self, properties: impl IntoIterator<Item = &'p Property>, stated: &str) -> Result<(String, Option<Box<dyn Fn(String) -> String>>)> {
+        let mut names = Vec::new();
+        let mut bindings = Vec::new();
+        for property in properties {
+            let name = property.name.inner().inner();
+            let PropertyAttrs::StructuralProperty(attributes) = &property.attrs else {
+                return Err(Error::other(format!("{} has a navigation property that cannot be converted as a complex value", property.name)));
+            };
+            let local = format!("read{}", variant_name(name));
+            let expression = self.read_field(&attributes.ptype, attributes.nullable, &attributes.annotations, &format!("{stated}.`{name}`"))?;
+            names.push(format!("`{name}` = {local}"));
+            bindings.push(format!("{local} <- {expression}"));
+        }
+        let wrap = if bindings.is_empty() { None } else {
+            Some(Box::new(move |constructed: String| format!("for {{ {} }} yield {constructed}", bindings.join("\n      "))) as Box<dyn Fn(String) -> String>)
         };
-        let mut kind = String::new();
-        // Each property other than the kind, and whether it is a collection the contract requires.
-        let mut properties = Vec::new();
-        for property in &record.properties {
-            let name = property.name.inner().inner().as_str();
-            match &property.attrs {
-                PropertyAttrs::StructuralProperty(stated) if name == KIND => kind = self.type_name(&stated.ptype.inner().to_string())?,
-                PropertyAttrs::StructuralProperty(stated) => properties.push((name,
-                    matches!(stated.ptype, OneOrCollection::Collection(_))
-                        && !flag(&stated.annotations, &self.libraries.optional_collection))),
-                PropertyAttrs::NavigationProperty(_) => properties.push((name, false)),
+        Ok((names.join(", "), wrap))
+    }
+
+    fn read_field(&self, ty: &TypeName, nullable: Option<IsNullable>, annotations: &[Annotation], stated: &str) -> Result<String> {
+        let item_type = ty.inner().to_string();
+        let item_domain = self.item_domain(ty)?;
+        match ty {
+            OneOrCollection::One(_) => {
+                if nullable.is_none_or(IsNullable::into_inner) {
+                    let read = self.read_value(&item_type, "value")?;
+                    Ok(format!("{stated}.fold[Either[String, Option[{item_domain}]]](Right(None))(value => ({read}).map(Some(_)))"))
+                } else { Ok(self.read_value(&item_type, stated)?) }
+            }
+            OneOrCollection::Collection(_) => {
+                let (converted, item) = self.read_collection(ty, annotations)?;
+                if flag(annotations, &self.libraries.optional_collection) {
+                    let sequence = Self::read_sequence(&converted, &item, "values");
+                    Ok(format!("{stated}.fold[Either[String, Option[List[{converted}]]]](Right(None))(values => ({sequence}).map(Some(_)))"))
+                } else { Ok(Self::read_sequence(&converted, &item, stated)) }
             }
         }
+    }
+
+    fn write_properties(&self, properties: &[Property], value: &str) -> Result<String> {
+        properties.iter().map(|property| {
+            let name = property.name.inner().inner();
+            let PropertyAttrs::StructuralProperty(attributes) = &property.attrs else {
+                return Err(Error::other(format!("{} has a navigation property that cannot be converted as a complex value", property.name)));
+            };
+            Ok(format!("`{name}` = {}", self.write_field(&attributes.ptype, attributes.nullable, &attributes.annotations, &format!("{value}.`{name}`"))?))
+        }).collect::<Result<Vec<_>>>().map(|fields| fields.join(", "))
+    }
+
+    fn write_field(&self, ty: &TypeName, nullable: Option<IsNullable>, annotations: &[Annotation], value: &str) -> Result<String> {
+        let item_type = ty.inner().to_string();
+        match ty {
+            OneOrCollection::One(_) => {
+                let open = self.open_enum(&item_type).is_some();
+                if nullable.is_none_or(IsNullable::into_inner) {
+                    if open {
+                        Ok(format!("{value}.flatMap(item => {})", self.open_enum_write(&item_type, "item")?))
+                    } else { Ok(format!("{value}.map(item => {})", self.write_value(&item_type, "item")?)) }
+                } else if open {
+                    Err(Error::other(format!(
+                        "the open enumeration {item_type} is required, so an unrecognized value cannot be absent")))
+                } else { Ok(self.write_value(&item_type, value)?) }
+            }
+            OneOrCollection::Collection(_) => {
+                if flag(annotations, &self.libraries.optional_collection) {
+                    Ok(format!("{value}.map(items => {})", self.write_collection_values(ty, annotations, "items")?))
+                } else { self.write_collection_values(ty, annotations, value) }
+            }
+        }
+    }
+
+    fn read_cases(&self, qualified: &str, entry: &ScalaType, domain: &str, record: &ComplexType, stated: &str) -> Result<String> {
+        let kind_type = record.properties.iter().find_map(|property| {
+            (property.name.inner().inner().as_str() == KIND).then(|| match &property.attrs {
+                PropertyAttrs::StructuralProperty(attributes) => self.type_name(&attributes.ptype.inner().to_string()).ok(),
+                PropertyAttrs::NavigationProperty(_) => None,
+            }).flatten()
+        }).ok_or_else(|| Error::other(format!("{qualified} has no kind property")))?;
         let mut cases = String::new();
         for (member, case) in &entry.cases {
-            let (constant, scala) = (format!("{kind}.`{}`", variant_name(member)), &case.scala);
-            let foreign = properties.iter().filter(|(name, _)| !case.properties.contains(*name)).collect::<Vec<_>>();
-            // Another kind's data is absent. A collection the contract requires holds nothing instead.
-            let unheld = |required: bool| if required { "Vector.empty" } else { "None" };
-            let _ = match (direction, scala.strip_suffix(".type")) {
-                (Direction::Write, Some(value)) => {
-                    let absent = foreign.iter().map(|(name, required)| format!(", `{name}` = {}", unheld(*required)))
-                        .collect::<String>();
-                    writeln!(cases, "    case _root_.{value} => {contract}(`{KIND}` = {constant}{absent})")
-                }
-                (Direction::Write, None) => {
-                    let absent = foreign.iter()
-                        .map(|(name, required)| format!(".withFieldConst(_.`{name}`, {})", unheld(*required)))
-                        .collect::<String>();
-                    writeln!(cases, "    case value: _root_.{scala} => value.into[{contract}].disableNonAnyValWrappers.withFieldConst(_.`{KIND}`, {constant}){absent}.transform")
-                }
-                (Direction::Read, value) => {
-                    let result = "_root_.io.scalaland.chimney.partial.Result";
-                    let foreign = foreign.iter().map(|(name, required)| if *required {
-                        format!("Option.when(stated.`{name}`.nonEmpty)(\"{name}\")")
-                    } else {
-                        format!("stated.`{name}`.map(_ => \"{name}\")")
-                    }).collect::<Vec<_>>().join(", ");
-                    let read = value.map_or_else(|| format!("stated.intoPartial[_root_.{scala}].disableNonAnyValWrappers.transform"),
-                        |value| format!("{result}.fromValue(_root_.{value})"));
-                    writeln!(cases, "    case {constant} => List[Option[String]]({foreign}).flatten.headOption
-      .fold[{result}[{domain}]]({read})(name => {result}.fromErrorString(s\"{member} states no $name\"))")
-                }
-            };
-        }
-        Ok(match direction {
-            Direction::Read => {
-                let partial = "_root_.io.scalaland.chimney.PartialTransformer";
-                format!("  private given `read {qualified}`: {partial}[{contract}, {domain}] = {partial}(stated => stated.`{KIND}` match {{\n{cases}  }})\n")
+            let constant = format!("{kind_type}.`{}`", variant_name(member));
+            let scala = case.scala.strip_suffix(".type").unwrap_or(&case.scala);
+            let scala = root_qualified_name(scala);
+            let mut foreign = Vec::new();
+            for property in &record.properties {
+                let name = property.name.inner().inner();
+                if name == KIND || case.properties.contains(name) { continue; }
+                foreign.push(match &property.attrs {
+                    PropertyAttrs::StructuralProperty(attributes) => match &attributes.ptype {
+                        OneOrCollection::Collection(_) if !flag(&attributes.annotations, &self.libraries.optional_collection) =>
+                            format!("Option.when({stated}.`{name}`.nonEmpty)(\"{name}\")"),
+                        OneOrCollection::One(_) if !attributes.nullable.is_none_or(IsNullable::into_inner) =>
+                            return Err(Error::other(format!(
+                                "{qualified}/{name} is required, so another kind cannot leave it absent"))),
+                        _ => format!("{stated}.`{name}`.map(_ => \"{name}\")"),
+                    },
+                    PropertyAttrs::NavigationProperty(_) => format!("{stated}.`{name}`.map(_ => \"{name}\")"),
+                });
             }
-            Direction::Write => format!("  private given `write {qualified}`: _root_.io.scalaland.chimney.Transformer[{domain}, {contract}] = _ match {{\n{cases}  }}\n"),
-        })
+            let invalid = if foreign.is_empty() { "None".to_owned() } else {
+                format!("List[Option[String]]({}).flatten.headOption", foreign.join(", "))
+            };
+            let mut names = Vec::new();
+            let mut bindings = Vec::new();
+            for property in &record.properties {
+                let name = property.name.inner().inner();
+                if !case.properties.contains(name) { continue; }
+                let PropertyAttrs::StructuralProperty(attributes) = &property.attrs else {
+                    return Err(Error::other(format!("{qualified}/{name} is a navigation property")));
+                };
+                let optional = case.optional.contains(name);
+                let target = format!("{stated}.`{name}`");
+                let expression = match &attributes.ptype {
+                    OneOrCollection::One(ty) => {
+                        let nullable = attributes.nullable.is_none_or(IsNullable::into_inner);
+                        if optional {
+                            if !nullable {
+                                return Err(Error::other(format!(
+                                    "{qualified}/{name} is optional in its case, so the contract must allow it to be absent")));
+                            }
+                            self.read_field(&attributes.ptype, attributes.nullable, &attributes.annotations, &target)?
+                        } else if nullable {
+                            let item_type = ty.to_string();
+                            let item_domain = if item_type.starts_with("Edm.") {
+                                primitive(&item_type)?.to_owned()
+                            } else { self.domain(&item_type)? };
+                            let read = self.read_value(&item_type, "value")?;
+                            format!("{target}.fold[Either[String, {item_domain}]](Left(\"{member} states no {name}\"))(value => {read})")
+                        } else {
+                            self.read_field(&attributes.ptype, attributes.nullable, &attributes.annotations, &target)?
+                        }
+                    }
+                    OneOrCollection::Collection(_) => {
+                        let optional_collection = flag(&attributes.annotations, &self.libraries.optional_collection);
+                        if optional {
+                            if !optional_collection {
+                                return Err(Error::other(format!(
+                                    "{qualified}/{name} is optional in its case, so the contract must allow it to be absent")));
+                            }
+                            self.read_field(&attributes.ptype, attributes.nullable, &attributes.annotations, &target)?
+                        } else {
+                            let (converted, item) = self.read_collection(&attributes.ptype, &attributes.annotations)?;
+                            if optional_collection {
+                                let sequence = Self::read_sequence(&converted, &item, "values");
+                                format!("{target}.fold[Either[String, List[{converted}]]](Left(\"{member} states no {name}\"))(values => {sequence})")
+                            } else {
+                                Self::read_sequence(&converted, &item, &target)
+                            }
+                        }
+                    }
+                };
+                let local = format!("read{}", variant_name(name));
+                names.push(format!("`{name}` = {local}"));
+                bindings.push(format!("{local} <- {expression}"));
+            }
+            let read = if names.is_empty() {
+                format!("Right({scala})")
+            } else {
+                format!("for {{ {} }} yield {scala}({})", bindings.join("\n      "), names.join(", "))
+            };
+            let _ = writeln!(cases, "      case {constant} => {invalid}.fold[Either[String, {domain}]]({read})(name => Left(s\"{member} states no $name\"))");
+        }
+        Ok(format!("({stated}.`{KIND}`) match {{\n{cases}    }}"))
+    }
+
+    fn write_cases(&self, qualified: &str, entry: &ScalaType, contract: &str, record: &ComplexType, value: &str) -> Result<String> {
+        let kind_type = record.properties.iter().find_map(|property| {
+            (property.name.inner().inner().as_str() == KIND).then(|| match &property.attrs {
+                PropertyAttrs::StructuralProperty(attributes) => self.type_name(&attributes.ptype.inner().to_string()).ok(),
+                PropertyAttrs::NavigationProperty(_) => None,
+            }).flatten()
+        }).ok_or_else(|| Error::other(format!("{qualified} has no kind property")))?;
+        let mut cases = String::new();
+        for (member, case) in &entry.cases {
+            let constant = format!("{kind_type}.`{}`", variant_name(member));
+            let scala = case.scala.strip_suffix(".type").unwrap_or(&case.scala);
+            let scala = root_qualified_name(scala);
+            let mut fields = vec![format!("`{KIND}` = {constant}")];
+            for property in &record.properties {
+                let name = property.name.inner().inner();
+                if name == KIND { continue; }
+                let field = if case.properties.contains(name) {
+                    let PropertyAttrs::StructuralProperty(attributes) = &property.attrs else {
+                        return Err(Error::other(format!("{qualified}/{name} is a navigation property")));
+                    };
+                    let target = format!("value.`{name}`");
+                    let optional = case.optional.contains(name);
+                    let optional_collection = flag(&attributes.annotations, &self.libraries.optional_collection);
+                    match &attributes.ptype {
+                        OneOrCollection::One(ty) => {
+                            let nullable = attributes.nullable.is_none_or(IsNullable::into_inner);
+                            if optional {
+                                if !nullable {
+                                    return Err(Error::other(format!(
+                                        "{qualified}/{name} is optional in its case, so the contract must allow it to be absent")));
+                                }
+                                self.write_field(&attributes.ptype, attributes.nullable, &attributes.annotations, &target)?
+                            } else {
+                                let item_type = ty.to_string();
+                                let open = self.open_enum(&item_type).is_some();
+                                if nullable {
+                                    if open { self.open_enum_write(&item_type, &target)? }
+                                    else { format!("Some({})", self.write_value(&item_type, &target)?) }
+                                } else if open {
+                                    return Err(Error::other(format!(
+                                        "the open enumeration {item_type} is required, so an unrecognized value cannot be absent")));
+                                } else {
+                                    self.write_value(&item_type, &target)?
+                                }
+                            }
+                        }
+                        OneOrCollection::Collection(_) => {
+                            if optional {
+                                if !optional_collection {
+                                    return Err(Error::other(format!(
+                                        "{qualified}/{name} is optional in its case, so the contract must allow it to be absent")));
+                                }
+                                self.write_field(&attributes.ptype, attributes.nullable, &attributes.annotations, &target)?
+                            } else {
+                                let values = self.write_collection_values(&attributes.ptype, &attributes.annotations, &target)?;
+                                if optional_collection { format!("Some({values})") } else { values }
+                            }
+                        }
+                    }
+                } else {
+                    match &property.attrs {
+                        PropertyAttrs::StructuralProperty(attributes) => match &attributes.ptype {
+                            OneOrCollection::Collection(_) if !flag(&attributes.annotations, &self.libraries.optional_collection) =>
+                                "Vector.empty".to_owned(),
+                            OneOrCollection::One(_) if !attributes.nullable.is_none_or(IsNullable::into_inner) =>
+                                return Err(Error::other(format!(
+                                    "{qualified}/{name} is required, so another kind cannot leave it absent"))),
+                            _ => "None".to_owned(),
+                        },
+                        PropertyAttrs::NavigationProperty(_) => "None".to_owned(),
+                    }
+                };
+                fields.push(format!("`{name}` = {field}"));
+            }
+            if case.properties.is_empty() {
+                let _ = writeln!(cases, "      case {scala} => {}({})", root_qualified_name(contract), fields.join(", "));
+            } else {
+                let _ = writeln!(cases, "      case value: {scala} => {}({})", root_qualified_name(contract), fields.join(", "));
+            }
+        }
+        Ok(format!("({value}) match {{\n{cases}    }}"))
+    }
+
+    /// Convert a stated value to its registered domain type, returning all refusals through an Either.
+    fn read_as(&self, qualified: &str, stated: &str, _domain: &str) -> Result<String> {
+        Ok(format!("accepted({})", self.read_value(qualified, stated)?))
+    }
+
+    /// Check that every reached type has a complete, compiler-checked conversion shape.
+    fn validate_conversion(&self, qualified: &str, direction: Direction) -> Result<()> {
+        match direction {
+            Direction::Read => { self.read_value(qualified, "stated")?; }
+            Direction::Write => if self.open_enum(qualified).is_none() { self.write_value(qualified, "value")?; }
+        }
+        Ok(())
     }
 
     fn field_type(
@@ -501,7 +806,7 @@ object {name} {{
         let mut numbers = Vec::new();
         for (position, member) in codes.members.iter().enumerate() {
             let wire = member.name.to_string();
-            let variant = format!("`{}`", variant_name(&wire));
+            let variant = format!("`{wire}`");
             let number = match &member.value {
                 Some(value) => value.parse::<i64>().map_err(Error::other)?,
                 None => i64::try_from(position).map_err(Error::other)?,
@@ -697,10 +1002,10 @@ object {name} {{
         Ok((properties, key))
     }
 
-    /// How the registry says an entity type is stored.
+    /// The registered managed JPA entity for a CSDL entity.
     fn persistence(&self, qualified: &str) -> Result<Persistence> {
         self.records.get(qualified).cloned()
-            .ok_or_else(|| Error::other(format!("the Scala registry states no record for {qualified}")))
+            .ok_or_else(|| Error::other(format!("the Scala registry states no managed JPA entity for {qualified}")))
     }
 
     /// The declaration of the type of the given qualified name.
@@ -760,7 +1065,7 @@ object {name} {{
         })
     }
 
-    /// What an operation answers: the stored record of an entity, a complex value, or a collection of complex values.
+    /// What an operation answers: a managed entity, a complex value, or a collection of complex values.
     fn served_answer(&self, name: &str, operation: &Action) -> Result<ServedAnswer> {
         let Some(result) = operation.return_type.as_ref() else {
             return Err(Error::other(format!("{name} must answer a record to be served")));
@@ -787,12 +1092,11 @@ object {name} {{
             Resource::Collection(_) => return Ok(None),
         };
         let name = resource.name().to_string();
-        let operation_type = format!("_root_.{}.{}.operations.{name}", self.libraries.scala_package,
-            self.libraries.roots.get(&name).ok_or_else(|| Error::other(format!("unassigned resource {name}")))?);
+        let operation_type = root_qualified_name(&format!("{}.{}.operations.{name}", self.libraries.scala_package,
+            self.libraries.roots.get(&name).ok_or_else(|| Error::other(format!("unassigned resource {name}")))?));
         let answer = self.served_answer(&name, operation)?;
         let mut handler_parameters = Vec::new();
         let mut parameters = Vec::new();
-        let mut conversions = BTreeSet::new();
         let mut arguments = Vec::new();
         let mut stated = Vec::new();
         let mut decoded_entity = false;
@@ -826,14 +1130,13 @@ object {name} {{
                         &format!("readDraft[{}](`{field}`, \"{field}\")", self.type_name(&ty)?), &domain)?);
                 }
                 Some(ServiceType::Entity(_)) if !function => {
-                    // Exxcellent invokes an entity action with the decoded JPA aggregate.
+                    // Exxcellent invokes an entity action with the mapped, managed JPA entity.
                     decoded_entity = true;
                     let record = self.persistence(&ty)?;
-                    conversions.insert(record.conversions);
-                    let domain = self.domain(&ty)?;
-                    handler_parameters.push(format!("`{field}`: {domain}"));
-                    parameters.push(format!("`{field}`: _root_.{}", record.entity));
-                    arguments.push(format!("required(`{field}`, \"{field}\").transformInto[{domain}]"));
+                    let entity = root_qualified_name(&record.entity);
+                    handler_parameters.push(format!("`{field}`: {entity}"));
+                    parameters.push(format!("`{field}`: {entity}"));
+                    arguments.push(format!("required(`{field}`, \"{field}\")"));
                 }
                 Some(ServiceType::Entity(_)) => {
                     let domain = self.domain(&ty)?;
@@ -864,31 +1167,31 @@ object {name} {{
         let mut refusals = Vec::new();
         for (status, failure, _) in &failures {
             let domain = self.domain(failure)?;
-            let _ = writeln!(cases, "      case failure: {domain} => {operation_type}.describeFailure(\
-                {operation_type}.Failure.Http{status}{}(failure.transformInto[{}]))", local_name(failure), self.type_name(failure)?);
+            let written = self.write_value(failure, "failure")?;
+            let binder = if written.contains("failure") { "failure" } else { "_" };
+            let _ = writeln!(cases, "      case {binder}: {domain} => {operation_type}.describeFailure(\
+                {operation_type}.Failure.Http{status}{}({written}))", local_name(failure));
             refusals.push(domain);
         }
         let refusals = refusals.join(" | ");
         let complex = self.runtime("ODataComplex");
         let value = "_root_.org.apache.olingo.commons.api.data.ComplexValue";
         let (answered, result, row, kind) = match answer {
-            ServedAnswer::Entity(Persistence { entity, stored, conversions: mapping }) => {
-                conversions.insert(mapping);
-                let row = format!("(record: _root_.{stored}) =>
-      summon[_root_.io.scalaland.chimney.Transformer[_root_.{stored}, _root_.{entity}]].transform(record)");
-                (format!("_root_.{stored}"), format!("_root_.{entity}"), row, "RecordAnswer")
+            ServedAnswer::Entity(Persistence { entity, .. }) => {
+                let entity = root_qualified_name(&entity);
+                (entity.clone(), entity, "identity".to_owned(), "RecordAnswer")
             }
             ServedAnswer::Complex { ty, contract } => {
                 let domain = self.domain(&ty)?;
                 (domain.clone(), value.to_owned(),
-                    format!("(record: {domain}) => summon[{complex}[{contract}]].writeComplex(record.transformInto[{contract}])"),
+                    format!("(record: {domain}) => summon[{complex}[{contract}]].writeComplex({})", self.write_value(&ty, "record")?),
                     "ComplexAnswer")
             }
             ServedAnswer::Complexes { ty, contract } => {
                 let domain = self.domain(&ty)?;
-                (format!("Vector[{domain}]"), format!("_root_.java.util.List[{value}]"),
-                    format!("(records: Vector[{domain}]) => _root_.scala.jdk.javaapi.CollectionConverters.asJava(
-      records.map(record => summon[{complex}[{contract}]].writeComplex(record.transformInto[{contract}])))"),
+                (format!("List[{domain}]"), format!("_root_.java.util.List[{value}]"),
+                    format!("(records: List[{domain}]) => _root_.scala.jdk.javaapi.CollectionConverters.asJava(
+      records.map(record => summon[{complex}[{contract}]].writeComplex({})))", self.write_value(&ty, "record")?),
                     "ComplexCollectionAnswer")
             }
         };
@@ -903,7 +1206,6 @@ object {name} {{
             "    {}(\"{name}\", List({alternatives}))({} =>\n      {}.{kind}({method}({}))),\n",
             self.runtime("ContractOperation"), if stated.is_empty() { "_" } else { "stated" }, self.runtime("OperationAnswer"), stated.join(", ")));
         Ok(Some(ServedAction {
-            conversions,
             contract,
             handler: format!("  def {method}({}): _root_.zio.IO[{refusals}, {answered}]\n", handler_parameters.join(", ")),
             action: format!("  def {method}({}): {result} =
@@ -927,7 +1229,7 @@ object {name} {{
         }
         for parameter in operation.parameters.iter().skip(usize::from(binding.is_some())) {
             let ty = parameter.ptype.inner().to_string();
-            // Exxcellent has already decoded action entity arguments to the registered JPA entity.
+            // Exxcellent passes an action's entity parameter as the registered managed JPA type.
             if !matches!(resource, Resource::Function(_, _)) && matches!(self.declared(&ty), Some(ServiceType::Entity(_))) {
                 continue;
             }
@@ -935,7 +1237,7 @@ object {name} {{
         }
         if let Some(result) = &operation.return_type {
             let ty = result.rtype.inner().to_string();
-            // A stored record answers as its JPA entity, through the record conversions the entity type names.
+            // Entity answers use the managed JPA type explicitly registered for the entity.
             if !matches!(self.declared(&ty), Some(ServiceType::Entity(_))) {
                 converted.push((Direction::Write, ty));
             }
@@ -973,16 +1275,13 @@ object {name} {{
         if actions.is_empty() {
             return Err(Error::other(format!("{library} serves no actions")));
         }
-        let conversions = actions.iter().flat_map(|action| &action.conversions).collect::<BTreeSet<_>>();
-        let mut registered = String::new();
         for (direction, types) in &reached {
             for ty in types {
                 if !self.registry[ty].held {
-                    registered.push_str(&self.conversion(ty, *direction)?);
+                    self.validate_conversion(ty, *direction)?;
                 }
             }
         }
-        let imports = conversions.iter().map(|object| format!("  import _root_.{object}.given\n")).collect::<String>();
         let handlers = actions.iter().map(|action| action.handler.as_str()).collect::<String>();
         let methods = actions.iter().map(|action| action.action.as_str()).collect::<Vec<_>>().join("\n");
         let entries = actions.iter().filter_map(|action| action.contract.as_deref()).collect::<String>();
@@ -1006,8 +1305,8 @@ object {name} {{
     if value == null then throw invalid(s\"The $parameter is required\") else value
 ";
         let candidates = [
-            ("accepted(", "  private def accepted[V](read: _root_.io.scalaland.chimney.partial.Result[V]): V =
-    read.asEither.fold(_ => throw invalid(read.asErrorPathMessageStrings.map(_._2).mkString(\"; \")), identity)
+            ("accepted(", "  private def accepted[V](read: Either[String, V]): V =
+    read.fold(reason => throw invalid(reason), identity)
 ".to_owned()),
             ("readRecord[", format!("  private def readRecord[R](value: _root_.org.apache.olingo.commons.api.data.Entity | Null, parameter: String)
       (using declared: {entity}[R]): R =
@@ -1042,8 +1341,6 @@ trait {trait_name} extends {handler_base} {{
 /** Convert Olingo parameters to domain inputs and return the declared record or operation failure. */
 @_root_.scala.annotation.experimental
 final class {}Actions(handlers: {trait_name}, errors: {errors}) extends {clock} {{
-  import _root_.io.scalaland.chimney.dsl.*
-{imports}{registered}
 {contract}{methods}{readers}
   private def answer[F <: Throwable, R, E](work: _root_.zio.IO[F, R], row: R => E)(describe: F => {refusal}): E =
     _root_.my.groupId.codec.BlockingShell.runWrite(work) match {{
@@ -1144,7 +1441,7 @@ object ServicePermissions {{
             let name = resource.name();
             let library = self.libraries.roots.get(name.as_ref())
                 .ok_or_else(|| Error::other(format!("unassigned resource {name}")))?;
-            let declaration = format!("_root_.{}.{library}.operations.{name}", self.libraries.scala_package);
+            let declaration = root_qualified_name(&format!("{}.{library}.operations.{name}", self.libraries.scala_package));
             let _ = writeln!(cases, "  case object {name} extends ODataResource");
             let _ = writeln!(names, "    case \"{name}\" => Some({name})");
             let _ = writeln!(permissions, "    ODataResource.{name} -> {declaration}.permissions,");
@@ -1245,13 +1542,12 @@ mod tests {
                 "Example.TaskId": {"type": "example.TaskId"},
                 "Example.Note": {"type": "example.Note"},
                 "Example.Missing": {"type": "example.Missing"},
+                "Example.Blank": {"type": "example.Blank"},
                 "Example.Amount": {"type": "squants.market.Money", "held": true},
             },
             "records": {
                 "Example.Task": {
                     "entity": "example.db.TaskEntity",
-                    "stored": "example.Task[example.Issued]",
-                    "conversions": "example.db.TaskRepository",
                 },
             },
         })
@@ -1264,6 +1560,30 @@ mod tests {
         registry
     }
 
+    /// Root-qualify paths exactly as an absolute Scala name can appear in generated metadata.
+    fn root_registry_paths(registry: &mut serde_json::Value) {
+        fn root_path(entry: &mut serde_json::Value, field: &str) {
+            let Some(path) = entry.get(field).and_then(serde_json::Value::as_str).map(str::to_owned) else {
+                return;
+            };
+            entry[field] = serde_json::json!(format!("_root_.{}", path.trim_start_matches("_root_.")));
+        }
+
+        for entry in registry["types"].as_object_mut().expect("the registry lists types").values_mut() {
+            for field in ["type", "read", "parse", "write", "record"] {
+                root_path(entry, field);
+            }
+            if let Some(cases) = entry.get_mut("cases").and_then(serde_json::Value::as_object_mut) {
+                for case in cases.values_mut() {
+                    root_path(case, "type");
+                }
+            }
+        }
+        for record in registry["records"].as_object_mut().expect("the registry lists records").values_mut() {
+            root_path(record, "entity");
+        }
+    }
+
     const SERVED_SERVICE: &str = r##"<edmx:Edmx xmlns:edmx="http://docs.oasis-open.org/odata/ns/edmx" Version="4.01">
           <edmx:DataServices><Schema xmlns="http://docs.oasis-open.org/odata/ns/edm" Namespace="Example">
             <EntityType Name="Task"><Key><PropertyRef Name="id"/></Key>
@@ -1273,6 +1593,7 @@ mod tests {
             <ComplexType Name="Note"><Property Name="text" Type="Edm.String"/>
               <Property Name="amount" Type="Example.Amount"/></ComplexType>
             <ComplexType Name="Missing"><Property Name="reason" Type="Edm.String"/></ComplexType>
+            <ComplexType Name="Blank" />
             <Action Name="Close" IsBound="true">
               <Parameter Name="task" Type="Example.Task" Nullable="false"/>
               <Parameter Name="note" Type="Example.Note" Nullable="false"/>
@@ -1287,6 +1608,12 @@ mod tests {
                   <Annotation Term="Core.Links"><Collection><Record>
                     <PropertyValue Property="rel" String="describedby"/>
                     <PropertyValue Property="href" String="#Example.Missing"/>
+                  </Record></Collection></Annotation>
+                </Record><Record>
+                  <PropertyValue Property="StatusCode" String="409"/>
+                  <Annotation Term="Core.Links"><Collection><Record>
+                    <PropertyValue Property="rel" String="describedby"/>
+                    <PropertyValue Property="href" String="#Example.Blank"/>
                   </Record></Collection></Annotation>
                 </Record></Collection></PropertyValue>
               </Record></Annotation>
@@ -1323,7 +1650,7 @@ mod tests {
             "PermissionMapping": "ERP.Security.PermissionMapping", "PermissionType": "ERP.Security.ApplicationPermission",
             "Roots": {"Close": "task", "Read": "task", "TaskCollection": "task"}, "ScalaPackage": "erp", "ScalaRuntime": "example.odata",
             "Sensitive": "ERP.sensitive", "ServedActions": {"task": "example.db"}, "Sparse": "ERP.sparse", "UnitPrice": "ERP.UsdUnitPrice",
-            "Types": {"Example.Amount": "task", "Example.Missing": "task", "Example.Note": "task", "Example.Task": "task", "Example.TaskId": "task"},
+            "Types": {"Example.Amount": "task", "Example.Blank": "task", "Example.Missing": "task", "Example.Note": "task", "Example.Task": "task", "Example.TaskId": "task"},
         })).expect("libraries fixture reads")
     }
 
@@ -1344,9 +1671,9 @@ mod tests {
         generator.served_actions("task", "example.db")
     }
 
-    // [utest -> dsn~bind-record-operations~1]
+    // [utest -> req~eliminate-chimney~1, dsn~bind-record-operations~1]
     #[test]
-    fn unbound_action_accepts_the_decoded_entity_without_a_second_wire_conversion() {
+    fn unbound_action_converts_the_decoded_entity_through_registered_fields() {
         let action = SERVED_SERVICE
             .replace("<Function Name=", "<Action Name=")
             .replace("</Function>", "</Action>")
@@ -1354,100 +1681,113 @@ mod tests {
             .replace("Function=\"Example.Read\"", "Action=\"Example.Read\"");
         let source = served_from(&action, registry()).expect("the action with an entity argument generates");
         assert!(source.contains("def read(`id`: java.lang.Long | Null, `draft`: _root_.example.db.TaskEntity)"), "{source}");
+        assert!(source.contains("def read(`id`: _root_.example.TaskId, `draft`: _root_.example.db.TaskEntity)"), "{source}");
         assert!(!source.contains("ContractOperation(\"Read\""), "Exxcellent serves the action from its entity\n{source}");
-        assert!(source.contains("required(`draft`, \"draft\").transformInto[_root_.example.Task]"), "{source}");
+        assert!(source.contains("handlers.read("), "{source}");
+        assert!(source.contains("required(`draft`, \"draft\")"), "{source}");
         assert!(!source.contains("private def readRecord["), "{source}");
-        assert!(!source.contains("private given `read Example.Task`"), "{source}");
+        assert!(!source.contains("chimney"), "{source}");
     }
 
-    // [utest -> dsn~bind-record-operations~1]
+    // [utest -> req~eliminate-chimney~1, dsn~bind-record-operations~1]
     #[test]
     fn served_action_runs_its_handler_in_domain_types_and_answers_the_stated_entity() {
         let source = served(registry()).expect("the task actions generate");
         for expected in [
             "package example.db {",
             "trait TaskActionHandlers extends _root_.example.odata.ODataActionHandlers {",
-            "  def close(`task`: _root_.example.TaskId, `note`: _root_.example.Note): _root_.zio.IO[_root_.example.Missing, _root_.example.Task[example.Issued]]",
-            "  def read(`id`: _root_.example.TaskId, `draft`: _root_.example.Task): _root_.zio.IO[_root_.example.Missing, Vector[_root_.example.Note]]",
-            "final class TaskActions(handlers: TaskActionHandlers, errors: _root_.example.odata.ODataOperationErrors) \
-                extends _root_.example.odata.ErpWallClockInstantConversions {",
-            "  import _root_.example.db.TaskRepository.given",
+            "  def close(",
+            "_root_.example.db.TaskEntity]",
+            "  def read(`id`: _root_.example.TaskId, `draft`: _root_.example.Task): _root_.zio.IO[_root_.example.Missing, List[_root_.example.Note]]",
+            "final class TaskActions(handlers: TaskActionHandlers",
             "def close(`task`: java.lang.Long | Null, `note`: _root_.org.apache.olingo.commons.api.data.ComplexValue | Null): _root_.example.db.TaskEntity",
             "_root_.example.odata.ContractOperation(\"Close\", List(List(\"EditTasks\")))(stated =>",
             "_root_.example.odata.OperationAnswer.RecordAnswer(close(stated.readScalar[java.lang.Long](\"task\").orNull, stated.readComplex(\"note\").orNull))",
             "_root_.example.odata.ContractOperation(\"Read\", List(List(\"ReadTasks\"), List(\"EditTasks\")))(stated =>",
             "_root_.example.odata.OperationAnswer.ComplexCollectionAnswer(read(stated.readScalar[java.lang.Long](\"id\").orNull, stated.readRecord(\"draft\").orNull))",
-            "handlers.close(_root_.erp.Example.TaskId(required[java.lang.Long](`task`, \"task\")).transformInto[_root_.example.TaskId], readDraft[_root_.erp.Example.Note](`note`, \"note\").transformInto[_root_.example.Note])",
-            "case failure: _root_.example.Missing => _root_.erp.task.operations.Close.describeFailure(_root_.erp.task.operations.Close.Failure.Http404Missing(failure.transformInto[_root_.erp.Example.Missing]))",
-            "def read(`id`: java.lang.Long | Null, `draft`: _root_.org.apache.olingo.commons.api.data.Entity | Null)",
+            "handlers.close(",
+            "case failure: _root_.example.Missing =>",
+            "case _: _root_.example.Blank =>",
+            "def read(",
             "new _root_.org.apache.olingo.jpa.exception.ODataErrorException(",
             "errors.describeFailure(refused.status, code, failure.getMessage, term, refused.value), _root_.java.util.Locale.ROOT)",
             "): _root_.java.util.List[_root_.org.apache.olingo.commons.api.data.ComplexValue] =",
-            "handlers.read(_root_.erp.Example.TaskId(required[java.lang.Long](`id`, \"id\")).transformInto[_root_.example.TaskId], readRecord[_root_.erp.Example.Task](`draft`, \"draft\").transformInto[_root_.example.Task])",
-            "summon[_root_.example.odata.ODataComplex[_root_.erp.Example.Note]].writeComplex(record.transformInto[_root_.erp.Example.Note])",
+            "handlers.read(",
+            "summon[_root_.example.odata.ODataComplex[_root_.erp.Example.Note]].writeComplex(",
             "private def required[V]",
             "private def readRecord[R]",
+            "private def accepted[V](read: Either[String, V]): V",
         ] {
-            assert!(source.contains(expected), "missing {expected} in\n{source}");
+            assert!(source.contains(expected), "missing {} in\n{}", expected, source);
         }
+        assert!(!source.contains("chimney"), "generated actions contain no Chimney conversion\n{source}");
     }
 
-    /// Each registered type converts through its own transformer, in the directions the operations need. A held type
-    /// is the same Scala type on both sides and needs none.
-    // [utest -> dsn~register-scala-domain-types~3]
+    /// Each registered type converts through direct compiler-checked constructors; held types remain identical.
+    // [utest -> req~eliminate-chimney~1, dsn~register-scala-domain-types~3]
     #[test]
-    fn served_actions_convert_each_registered_type_through_its_own_transformer() {
+    fn served_actions_convert_registered_types_directly() {
         let source = served(registry()).expect("the task actions generate");
-        let transformer = "_root_.io.scalaland.chimney.Transformer";
-        for (name, from, to) in [
-            ("read Example.TaskId", "_root_.erp.Example.TaskId", "_root_.example.TaskId"),
-            ("read Example.Task", "_root_.erp.Example.Task", "_root_.example.Task"),
-            ("read Example.Note", "_root_.erp.Example.Note", "_root_.example.Note"),
-            ("write Example.Note", "_root_.example.Note", "_root_.erp.Example.Note"),
-            ("write Example.Missing", "_root_.example.Missing", "_root_.erp.Example.Missing"),
-        ] {
-            let expected = format!("  private given `{name}`: {transformer}[{from}, {to}] = {transformer}.derive[{from}, {to}]");
-            assert!(source.contains(&expected), "missing {expected} in\n{source}");
-        }
-        assert!(!source.contains("Example.Amount`"), "a held type has no transformer in\n{source}");
-        assert!(!source.contains("write Example.Task`"), "nothing answers the task's model in\n{source}");
+        assert!(source.contains("_root_.example.TaskId("), "{source}");
+        assert!(source.contains("_root_.example.Note("), "{source}");
+        assert!(source.contains("_root_.erp.Example.Note("), "{source}");
+        assert!(source.contains("_root_.erp.Example.Missing("), "{source}");
+        assert!(!source.contains("chimney"), "generated actions contain no Chimney conversion\n{source}");
     }
 
-    /// A type definition whose domain type refines the stated value converts through the domain function its entry
-    /// names for the direction an operation reaches, and generation stops when that function is not named.
-    // [utest -> dsn~register-scala-domain-types~3]
+    /// Absolute registry paths produce one Scala root qualifier in every generated action conversion.
+    // [utest -> req~eliminate-chimney~1, dsn~register-scala-domain-types~3]
+    #[test]
+    fn served_actions_root_qualify_registered_types_once() {
+        let mut registry = registry();
+        registry["types"]["Example.TaskId"]["parse"] = "example.TaskId.parse".into();
+        registry["types"]["Example.TaskId"]["write"] = "example.TaskId.value".into();
+        registry["types"]["Example.Note"]["record"] = "example.NoteProperties".into();
+        registry["types"]["Example.Note"]["parse"] = "example.Note.of".into();
+        registry["types"]["Example.Note"]["write"] = "example.Note.properties".into();
+        root_registry_paths(&mut registry);
+
+        let source = served(registry).expect("root-qualified registered paths generate");
+        assert!(!source.contains("_root_._root_"), "{source}");
+        for expected in [
+            "_root_.example.TaskId.parse(",
+            "_root_.example.NoteProperties(",
+            "_root_.example.Note.of(",
+            "_root_.example.Note.properties(",
+            "_root_.example.db.TaskEntity",
+        ] {
+            assert!(source.contains(expected), "missing {} in\n{}", expected, source);
+        }
+    }
+
+    /// A refined type uses the named function and generation stops when a needed direction is absent.
+    // [utest -> req~eliminate-chimney~1, dsn~register-scala-domain-types~3]
     #[test]
     fn served_actions_convert_refined_values_through_the_registered_domain_functions() {
         let source = served(refined("read", "example.TaskId.number")).expect("the task actions generate");
-        let expected = "  private given `read Example.TaskId`: _root_.io.scalaland.chimney.Transformer[_root_.erp.Example.TaskId, \
-            _root_.example.TaskId] = stated => _root_.example.TaskId.number(stated.value)";
-        assert!(source.contains(expected), "missing {expected} in\n{source}");
+        assert!(source.contains("_root_.example.TaskId.number("), "{source}");
         let failure = served(refined("write", "example.TaskId.value"))
             .expect_err("a refined value read without a read function is not converted");
         assert_eq!(failure.to_string(), "the Scala registry gives Example.TaskId no read function");
     }
 
-    /// A value the domain can refuse is parsed where the request is read, and so is every record holding one.
-    // [utest -> dsn~register-scala-domain-types~3]
+    /// A value the domain can refuse is parsed through its registered Either function.
+    // [utest -> req~eliminate-chimney~1, dsn~register-scala-domain-types~3]
     #[test]
     fn served_actions_refuse_values_the_registered_domain_function_refuses() {
         let source = served(refined("parse", "example.TaskId.parse")).expect("the task actions generate");
-        let partial = "_root_.io.scalaland.chimney.PartialTransformer";
         for expected in [
-            format!("`read Example.TaskId`: {partial}[_root_.erp.Example.TaskId, _root_.example.TaskId] = {partial}(stated => \
-                _root_.io.scalaland.chimney.partial.Result.fromEitherString(_root_.example.TaskId.parse(stated.value)))"),
-            format!("`read Example.Task`: {partial}[_root_.erp.Example.Task, _root_.example.Task] = {partial}.derive["),
-            "accepted(_root_.erp.Example.TaskId(required[java.lang.Long](`id`, \"id\")).transformIntoPartial[_root_.example.TaskId])".to_owned(),
-            "accepted(readRecord[_root_.erp.Example.Task](`draft`, \"draft\").transformIntoPartial[_root_.example.Task])".to_owned(),
-            "readDraft[_root_.erp.Example.Note](`note`, \"note\").transformInto[_root_.example.Note]".to_owned(),
-            "private def accepted[V]".to_owned(),
+            "_root_.example.TaskId.parse(",
+            "private def accepted[V](read: Either[String, V]): V",
+            "read.fold(reason => throw invalid(reason), identity)",
         ] {
             assert!(source.contains(&expected), "missing {expected} in\n{source}");
         }
+        assert!(!source.contains("chimney"), "generated actions contain no Chimney conversion\n{source}");
     }
 
-    /// A record the domain can refuse as a whole is parsed from the record that holds its properties.
-    // [utest -> dsn~register-scala-domain-types~3]
+    /// A record the domain can refuse is constructed through its declared fields and parser.
+    // [utest -> req~eliminate-chimney~1, dsn~register-scala-domain-types~3]
     #[test]
     fn served_actions_refuse_records_the_registered_domain_function_refuses() {
         let mut registry = registry();
@@ -1455,14 +1795,13 @@ mod tests {
             "type": "example.Note", "record": "example.NoteProperties", "parse": "example.Note.of", "write": "example.Note.properties",
         });
         let source = served(registry).expect("the task actions generate");
-        let expected = "stated.intoPartial[_root_.example.NoteProperties].transform.flatMap(value => \
-            _root_.io.scalaland.chimney.partial.Result.fromEitherString(_root_.example.Note.of(value))))";
-        assert!(source.contains(expected), "missing {expected} in\n{source}");
-        assert!(source.contains("accepted(readDraft[_root_.erp.Example.Note](`note`, \"note\").transformIntoPartial[_root_.example.Note])"), "{source}");
+        assert!(source.contains("for { readText <-"), "{source}");
+        assert!(source.contains(").flatMap(value => _root_.example.Note.of(value))"), "{source}");
+        assert!(!source.contains("chimney"), "generated actions contain no Chimney conversion\n{source}");
     }
 
     /// The registry is explicit: a type an operation reaches without an entry stops generation, which names it.
-    // [utest -> dsn~register-scala-domain-types~3]
+    // [utest -> req~eliminate-chimney~1, dsn~register-scala-domain-types~3]
     #[test]
     fn served_actions_need_every_reached_type_in_the_registry() {
         let mut registry = registry();
@@ -1472,7 +1811,7 @@ mod tests {
     }
 
     /// An entry for a type the CSDL does not declare, or a function for a type that is no type definition, is refused.
-    // [utest -> dsn~register-scala-domain-types~3]
+    // [utest -> req~eliminate-chimney~1, dsn~register-scala-domain-types~3]
     #[test]
     fn the_registry_fits_the_declared_types() {
         let mut unknown = registry();
@@ -1487,11 +1826,11 @@ mod tests {
 
     // [utest -> dsn~bind-record-operations~1]
     #[test]
-    fn served_action_needs_the_registry_to_state_how_the_entity_is_stored() {
+    fn served_action_needs_the_registry_to_map_the_entity_to_jpa() {
         let mut registry = registry();
         registry["records"] = serde_json::json!({});
         let failure = served(registry).expect_err("an entity without a record is not served");
-        assert_eq!(failure.to_string(), "the Scala registry states no record for Example.Task");
+        assert_eq!(failure.to_string(), "the Scala registry states no managed JPA entity for Example.Task");
     }
 
     const KINDS: &str = r#"<edmx:Edmx xmlns:edmx="http://docs.oasis-open.org/odata/ns/edmx" Version="4.01">
@@ -1503,70 +1842,238 @@ mod tests {
           </Schema></edmx:DataServices></edmx:Edmx>"#;
 
     /// The conversion of `Example.Selection`, whose kinds the registry gives `cases`.
-    fn cased(cases: serde_json::Value, direction: Direction) -> Result<String> {
-        let document = Edmx::parse(KINDS).expect("CSDL fixture parses");
+    fn cased(cases: serde_json::Value, direction: Direction, input: &str) -> Result<String> {
+        cased_in(KINDS, cases, direction, input)
+    }
+
+    /// The conversion of the fixture's `Example.Selection`-shaped complex type, whose kinds the registry gives `cases`.
+    fn cased_in(source: &str, cases: serde_json::Value, direction: Direction, input: &str) -> Result<String> {
+        cased_named(source, "Example.Selection", "Example.SelectionKind", "example.Selection", cases, direction, input)
+    }
+
+    fn cased_named(source: &str, complex: &str, kind: &str, scala_type: &str, cases: serde_json::Value,
+        direction: Direction, input: &str) -> Result<String> {
+        let document = Edmx::parse(source).expect("CSDL fixture parses");
         let bundle = SchemaBundle::new(vec![document], vec![]);
         let service = bundle.compile_odata().expect("the service compiles");
         let mut libraries = served_libraries();
-        libraries.types = ["Example.Selection", "Example.SelectionKind"].map(|ty| (ty.to_owned(), "task".to_owned())).into();
-        let scala = serde_json::from_value::<ScalaRegistry>(serde_json::json!({
-            "types": {"Example.Selection": {"type": "example.Selection", "cases": cases}}, "records": {},
-        })).expect("the registry reads");
+        libraries.types = [complex, kind].iter().map(|ty| ((*ty).to_owned(), "task".to_owned())).collect();
+        let mut types = serde_json::Map::new();
+        types.insert(complex.to_owned(), serde_json::json!({"type": scala_type, "cases": cases}));
+        let scala = serde_json::from_value::<ScalaRegistry>(serde_json::json!({"types": types, "records": {}}))
+            .expect("the registry reads");
         check_registry(&service, &scala)?;
-        Generator { service: &service, libraries: &libraries, sessions: BTreeSet::new(), registry: &scala.types, records: &scala.records }
-            .conversion("Example.Selection", direction)
+        let generator = Generator { service: &service, libraries: &libraries, sessions: BTreeSet::new(), registry: &scala.types, records: &scala.records };
+        match direction {
+            Direction::Read => generator.read_value(complex, input),
+            Direction::Write => generator.write_value(complex, input),
+        }
     }
 
-    // [utest -> dsn~register-scala-domain-types~3]
+    // [utest -> req~eliminate-chimney~1, dsn~register-scala-domain-types~3]
     #[test]
     fn an_open_enumeration_keeps_every_member_and_leaves_out_only_an_unrecognized_value() {
         let document = Edmx::parse(r#"<edmx:Edmx Version="4.01" xmlns:edmx="http://docs.oasis-open.org/odata/ns/edmx"><edmx:DataServices>
             <Schema Namespace="Example" xmlns="http://docs.oasis-open.org/odata/ns/edm">
-              <EnumType Name="PlaceKind"><Annotation Term="ERP.openEnum" Bool="true"/><Member Name="STREET"/><Member Name="BLOCK"/></EnumType>
+              <EnumType Name="PlaceKind"><Annotation Term="ERP.openEnum" Bool="true"/><Member Name="STREET"/><Member Name="BLOCK"/><Member Name="pricingKey"/></EnumType>
+              <ComplexType Name="HeldPlace"><Property Name="place" Type="Example.PlaceKind"/></ComplexType>
+              <ComplexType Name="RequiredPlace"><Property Name="place" Type="Example.PlaceKind" Nullable="false"/></ComplexType>
             </Schema></edmx:DataServices></edmx:Edmx>"#).expect("CSDL fixture parses");
         let bundle = SchemaBundle::new(vec![document], vec![]);
         let service = bundle.compile_odata().expect("the service compiles");
         let mut libraries = served_libraries();
-        libraries.types = [("Example.PlaceKind".to_owned(), "task".to_owned())].into();
+        libraries.types = ["Example.PlaceKind", "Example.HeldPlace", "Example.RequiredPlace"]
+            .map(|ty| (ty.to_owned(), "task".to_owned())).into();
         let scala = serde_json::from_value::<ScalaRegistry>(serde_json::json!({
-            "types": {"Example.PlaceKind": {"type": "example.PlaceKind"}}, "records": {},
+            "types": {
+                "Example.PlaceKind": {"type": "example.PlaceKind"},
+                "Example.HeldPlace": {"type": "example.HeldPlace"},
+                "Example.RequiredPlace": {"type": "example.RequiredPlace"},
+            },
+            "records": {},
         })).expect("the registry reads");
-        let written = Generator { service: &service, libraries: &libraries, sessions: BTreeSet::new(), registry: &scala.types, records: &scala.records }
-            .conversion("Example.PlaceKind", Direction::Write).expect("the place kind is written");
+        let generator = Generator { service: &service, libraries: &libraries, sessions: BTreeSet::new(), registry: &scala.types, records: &scala.records };
+        let (place, declared) = service.types.iter()
+            .find(|(name, _)| name.to_string() == "Example.PlaceKind").expect("the place kind is declared");
+        let model = generator.model(*place, declared).expect("the place kind model generates");
         for expected in [
-            "Transformer[Option[_root_.example.PlaceKind], Option[_root_.erp.Example.PlaceKind]]",
+            "case object `STREET` extends PlaceKind { val csdlName = \"STREET\" }",
+            "case object `BLOCK` extends PlaceKind { val csdlName = \"BLOCK\" }",
+            "case object `pricingKey` extends PlaceKind { val csdlName = \"pricingKey\" }",
+        ] {
+            assert!(model.contains(expected), "{}: {}", expected, model);
+        }
+        assert!(!model.contains("$Unknown"), "{}", model);
+        let read = generator.read_value("Example.PlaceKind", "value").expect("the place kind is read");
+        assert!(read.contains("case _root_.erp.Example.PlaceKind.`pricingKey` => Right(_root_.example.PlaceKind.`PricingKey`)"), "{}", read);
+        assert!(!read.contains("$Unknown"), "{}", read);
+        let written = generator.write_value("Example.HeldPlace", "value").expect("the held place is written");
+        for expected in [
             "case _root_.example.PlaceKind.`STREET` => Some(_root_.erp.Example.PlaceKind.`STREET`)",
             "case _root_.example.PlaceKind.`BLOCK` => Some(_root_.erp.Example.PlaceKind.`BLOCK`)",
+            "case _root_.example.PlaceKind.`PricingKey` => Some(_root_.erp.Example.PlaceKind.`pricingKey`)",
             "case _: _root_.example.PlaceKind.`$Unknown` => None",
         ] {
-            assert!(written.contains(expected), "{expected}: {written}");
+            assert!(written.contains(expected), "{}: {}", expected, written);
         }
+        assert!(written.contains("value.`place`.flatMap(item =>"), "{}", written);
+        assert!(!written.contains("chimney"), "{}", written);
+        let required = generator.write_value("Example.RequiredPlace", "value")
+            .expect_err("a required open enumeration cannot leave an unrecognized value out");
+        assert_eq!(required.to_string(),
+            "the open enumeration Example.PlaceKind is required, so an unrecognized value cannot be absent");
     }
 
-    // [utest -> dsn~state-kinds-without-unions~1]
+    // [utest -> req~eliminate-chimney~1, dsn~register-scala-domain-types~3, dsn~state-kinds-without-unions~1]
     #[test]
     fn a_kind_converts_to_its_registered_case_and_refuses_another_kinds_data() {
         let cases = || serde_json::json!({
             "All": {"type": "example.Selection.All.type"},
             "Listed": {"type": "example.Selection.Listed", "properties": ["note"]},
         });
-        let read = cased(cases(), Direction::Read).expect("the selection reads");
-        assert!(read.contains("case _root_.erp.Example.SelectionKind.`All` => List[Option[String]](stated.`note`.map(_ => \"note\")).flatten"), "{}", read);
-        assert!(read.contains("fromErrorString(s\"All states no $name\")"), "{}", read);
-        assert!(read.contains("stated.intoPartial[_root_.example.Selection.Listed].disableNonAnyValWrappers.transform"), "{}", read);
-        let write = cased(cases(), Direction::Write).expect("the selection writes");
+        let read = cased(cases(), Direction::Read, "input").expect("the selection reads");
+        assert!(read.contains("case _root_.erp.Example.SelectionKind.`All` =>"), "{}", read);
+        assert!(read.contains("Left(s\"All states no $name\")"), "{}", read);
+        assert!(read.contains("_root_.example.Selection.Listed("), "{}", read);
+        assert!(read.contains("input.`note`"), "{read}");
+        assert!(read.contains("Left(\"Listed states no note\")"), "{read}");
+        assert!(!read.contains("stated."), "{read}");
+        assert!(!read.contains("chimney"), "{}", read);
+        let write = cased(cases(), Direction::Write, "value").expect("the selection writes");
         assert!(write.contains("case _root_.example.Selection.All => _root_.erp.Example.Selection(`kind` = _root_.erp.Example.SelectionKind.`All`, `note` = None)"), "{}", write);
-        assert!(write.contains("case value: _root_.example.Selection.Listed => value.into[_root_.erp.Example.Selection].disableNonAnyValWrappers"), "{}", write);
+        assert!(write.contains("case value: _root_.example.Selection.Listed => _root_.erp.Example.Selection("), "{}", write);
+        assert!(write.contains("`note` = Some(value.`note`)"), "{}", write);
+        assert!(!write.contains("chimney"), "{}", write);
     }
 
-    // [utest -> dsn~state-kinds-without-unions~1]
+    // [utest -> dsn~state-kinds-without-unions~1, dsn~register-scala-domain-types~3]
+    #[test]
+    fn optional_kind_data_stays_optional_and_required_kind_data_names_the_missing_property() {
+        let cases = || serde_json::json!({
+            "All": {"type": "example.Selection.All.type"},
+            "Listed": {"type": "example.Selection.Listed", "properties": ["note"], "optional": ["note"]},
+        });
+        let read = cased(cases(), Direction::Read, "input").expect("the optional selection reads");
+        assert!(read.contains("input.`note`.fold[Either[String, Option[String]]](Right(None))(value => (Right(value)).map(Some(_)))"), "{}", read);
+        assert!(read.contains("_root_.example.Selection.Listed("), "{}", read);
+        let write = cased(cases(), Direction::Write, "value").expect("the optional selection writes");
+        assert!(write.contains("`note` = value.`note`.map(item => item)"), "{}", write);
+        let failure = cased(serde_json::json!({
+            "All": {"type": "example.Selection.All.type"},
+            "Listed": {"type": "example.Selection.Listed", "properties": ["note"], "optional": ["other"]},
+        }), Direction::Read, "input").expect_err("optional data must belong to its case");
+        assert_eq!(failure.to_string(), "the optional properties of Example.Selection are not data of its cases");
+        let required_note = KINDS.replace("<Property Name=\"note\" Type=\"Edm.String\"/>",
+            "<Property Name=\"note\" Type=\"Edm.String\" Nullable=\"false\"/>");
+        let failure = cased_in(&required_note, serde_json::json!({
+            "All": {"type": "example.Selection.All.type"},
+            "Listed": {"type": "example.Selection.Listed", "properties": ["note"]},
+        }), Direction::Write, "value").expect_err("required data cannot be left out for another kind");
+        assert_eq!(failure.to_string(),
+            "Example.Selection/note is required, so another kind cannot leave it absent");
+        let single_kind = r#"<edmx:Edmx xmlns:edmx="http://docs.oasis-open.org/odata/ns/edmx" Version="4.01">
+              <edmx:DataServices><Schema xmlns="http://docs.oasis-open.org/odata/ns/edm" Namespace="Example">
+                <EnumType Name="OnlySelectionKind"><Member Name="Only"/></EnumType>
+                <ComplexType Name="OnlySelection"><Property Name="kind" Type="Example.OnlySelectionKind" Nullable="false"/>
+                  <Property Name="note" Type="Edm.String" Nullable="false"/></ComplexType>
+              </Schema></edmx:DataServices></edmx:Edmx>"#;
+        let failure = cased_named(single_kind, "Example.OnlySelection", "Example.OnlySelectionKind",
+            "example.OnlySelection", serde_json::json!({
+                "Only": {"type": "example.OnlySelection.Only", "properties": ["note"], "optional": ["note"]},
+            }), Direction::Write, "value").expect_err("required data cannot be marked optional");
+        assert_eq!(failure.to_string(),
+            "Example.OnlySelection/note is optional in its case, so the contract must allow it to be absent");
+    }
+
+    // [utest -> dsn~state-kinds-without-unions~1, dsn~register-scala-domain-types~3]
+    #[test]
+    fn kind_data_and_another_kinds_absence_follow_the_declared_collection_shape() {
+        let source = r#"<edmx:Edmx xmlns:edmx="http://docs.oasis-open.org/odata/ns/edmx" Version="4.01">
+              <edmx:DataServices><Schema xmlns="http://docs.oasis-open.org/odata/ns/edm" Namespace="Example">
+                <EnumType Name="BagKind"><Member Name="All"/><Member Name="Listed"/></EnumType>
+                <ComplexType Name="Bag"><Property Name="kind" Type="Example.BagKind" Nullable="false"/>
+                  <Property Name="required" Type="Collection(Edm.String)" Nullable="false">
+                    <Annotation Term="ERP.CollectionName" String="Example.StringList" />
+                  </Property>
+                  <Property Name="optional" Type="Collection(Edm.String)" Nullable="false">
+                    <Annotation Term="ERP.CollectionName" String="Example.StringList" />
+                    <Annotation Term="ERP.OptionalCollection" Bool="true" />
+                  </Property>
+                </ComplexType>
+                <EntityContainer Name="Service"/>
+              </Schema></edmx:DataServices></edmx:Edmx>"#;
+        let document = Edmx::parse(source).expect("CSDL fixture parses");
+        let bundle = SchemaBundle::new(vec![document], vec![]);
+        let service = bundle.compile_odata().expect("the service compiles");
+        let mut libraries = served_libraries();
+        libraries.types = ["Example.Bag", "Example.BagKind"].map(|ty| (ty.to_owned(), "task".to_owned())).into();
+        let scala = serde_json::from_value::<ScalaRegistry>(serde_json::json!({
+            "types": {"Example.Bag": {"type": "example.Bag", "cases": {
+                "All": {"type": "example.Bag.All", "properties": ["required"]},
+                "Listed": {"type": "example.Bag.Listed", "properties": ["optional"]},
+            }}},
+            "records": {},
+        })).expect("the registry reads");
+        check_registry(&service, &scala).expect("the registry fits the kinds");
+        let generator = Generator { service: &service, libraries: &libraries, sessions: BTreeSet::new(),
+            registry: &scala.types, records: &scala.records };
+        let read = generator.read_value("Example.Bag", "input").expect("the bag reads");
+        assert!(read.contains("input.`optional`.fold[Either[String, List[String]]](Left(\"Listed states no optional\"))"), "{}", read);
+        assert!(read.contains("Option.when(input.`required`.nonEmpty)(\"required\")"), "{}", read);
+        assert!(read.contains("input.`required`.foldLeft(Right(List.empty): Either[String, List[String]])"), "{}", read);
+        let write = generator.write_value("Example.Bag", "value").expect("the bag writes");
+        assert!(write.contains("`required` = value.`required`.map(item => item).toVector"), "{}", write);
+        assert!(write.contains("`required` = Vector.empty"), "{}", write);
+        assert!(write.contains("`optional` = Some(value.`optional`.map(item => item).toVector)"), "{}", write);
+        assert!(write.contains("`optional` = None"), "{}", write);
+    }
+
+    // [utest -> req~eliminate-chimney~1, dsn~register-scala-domain-types~3]
+    #[test]
+    fn direct_conversion_preserves_required_optional_and_sparse_collection_shapes() {
+        let document = Edmx::parse(r#"<edmx:Edmx Version="4.01" xmlns:edmx="http://docs.oasis-open.org/odata/ns/edmx"><edmx:DataServices>
+            <Schema Namespace="Example" xmlns="http://docs.oasis-open.org/odata/ns/edm">
+              <ComplexType Name="Bag">
+                <Property Name="required" Type="Collection(Edm.String)" Nullable="false"/>
+                <Property Name="optional" Type="Collection(Edm.String)" Nullable="false">
+                  <Annotation Term="ERP.OptionalCollection" Bool="true"/>
+                </Property>
+                <Property Name="sparse" Type="Collection(Edm.String)" Nullable="false">
+                  <Annotation Term="ERP.sparse" Bool="true"/>
+                </Property>
+              </ComplexType>
+            </Schema></edmx:DataServices></edmx:Edmx>"#).expect("CSDL fixture parses");
+        let bundle = SchemaBundle::new(vec![document], vec![]);
+        let service = bundle.compile_odata().expect("the service compiles");
+        let mut libraries = served_libraries();
+        libraries.types = [("Example.Bag".to_owned(), "task".to_owned())].into();
+        let scala = serde_json::from_value::<ScalaRegistry>(serde_json::json!({
+            "types": {"Example.Bag": {"type": "example.Bag"}}, "records": {},
+        })).expect("the registry reads");
+        let generator = Generator { service: &service, libraries: &libraries, sessions: BTreeSet::new(),
+            registry: &scala.types, records: &scala.records };
+        let read = generator.read_value("Example.Bag", "stated").expect("the bag reads");
+        assert!(read.contains("readRequired <-"), "{read}");
+        assert!(read.contains("readOptional <- stated."), "{read}");
+        assert!(read.contains("Option[List[String]]"), "{read}");
+        assert!(read.contains("readSparse <- stated."), "{read}");
+        assert!(read.contains("Either[String, Option[String]]"), "{read}");
+        let write = generator.write_value("Example.Bag", "value").expect("the bag writes");
+        assert!(write.contains("required"), "{write}");
+        assert!(write.contains("optional"), "{write}");
+        assert!(write.contains("sparse"), "{write}");
+        assert!(write.contains("items.map(item => item)"), "{write}");
+        assert!(write.contains("item.map(value => value)"), "{write}");
+    }
+
+    // [utest -> req~eliminate-chimney~1, dsn~state-kinds-without-unions~1]
     #[test]
     fn the_registered_cases_are_the_declared_kinds_and_hold_every_property() {
-        let failure = cased(serde_json::json!({"All": {"type": "example.Selection.All.type"}}), Direction::Read).expect_err("a kind lacks a case");
+        let failure = cased(serde_json::json!({"All": {"type": "example.Selection.All.type"}}), Direction::Read, "stated").expect_err("a kind lacks a case");
         assert_eq!(failure.to_string(), "the cases of Example.Selection are not the members of its kind");
         let failure = cased(serde_json::json!({
             "All": {"type": "example.Selection.All.type"}, "Listed": {"type": "example.Selection.Listed"},
-        }), Direction::Read).expect_err("no case holds the note");
+        }), Direction::Read, "stated").expect_err("no case holds the note");
         assert_eq!(failure.to_string(), "the cases of Example.Selection do not hold exactly its other properties");
     }
 
