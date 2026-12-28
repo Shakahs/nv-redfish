@@ -1,6 +1,6 @@
-"""The OData schema compiler and its two code generators."""
+"""The OData schema compiler."""
 
-load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library")
+load("@rules_rust//rust:defs.bzl", "rust_library")
 load("//tools/lint:starlark_sources.bzl", "starlark_sources")
 
 rust_library(
@@ -28,34 +28,6 @@ rust_library(
         "@odata_compiler_crates//:syn",
         "@odata_compiler_crates//:tagged-types",
         "@odata_compiler_crates//:toml",
-    ],
-)
-
-rust_binary(
-    name = "odata_rust",
-    srcs = ["src/bin/odata-rust.rs"],
-    crate_root = "src/bin/odata-rust.rs",
-    edition = "2018",
-    visibility = ["//frontend-rs/erp_api:__pkg__"],
-    deps = [
-        ":nv_redfish_csdl_compiler",
-        "@odata_compiler_crates//:clap",
-        "@odata_compiler_crates//:prettyplease",
-        "@odata_compiler_crates//:serde_json",
-        "@odata_compiler_crates//:syn",
-    ],
-)
-
-rust_binary(
-    name = "odata_scala",
-    srcs = ["src/bin/odata-scala.rs"],
-    crate_root = "src/bin/odata-scala.rs",
-    edition = "2018",
-    visibility = ["//web/common/odata:__pkg__"],
-    deps = [
-        ":nv_redfish_csdl_compiler",
-        "@odata_compiler_crates//:clap",
-        "@odata_compiler_crates//:serde_json",
     ],
 )
 

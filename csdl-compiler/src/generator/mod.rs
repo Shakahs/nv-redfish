@@ -93,7 +93,6 @@ pub mod common_rust;
 pub mod server_rust;
 
 /// Scala bindings for an Olingo server.
-pub mod server_scala;
 
 /// manipulate strings to produce patterns suitable for different languages (e.g, `CamelCase` to `snake_case` conversion)
 pub mod casemungler;

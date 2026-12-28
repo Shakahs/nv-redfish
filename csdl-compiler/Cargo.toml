@@ -26,11 +26,3 @@ clap = { workspace = true, features = [ "derive" ] }
 toml = { workspace = true, features = [ "parse", "serde" ] }
 
 serde_json = { workspace = true, features = [ "std" ] }
-
-[[bin]]
-name = "odata-rust"
-path = "src/bin/odata-rust.rs"
-
-[[bin]]
-name = "odata-scala"
-path = "src/bin/odata-scala.rs"
