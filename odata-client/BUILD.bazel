@@ -78,7 +78,7 @@ rust_library(
         "//vendor/nv-redfish/bmc-http:nv_redfish_bmc_http",
         "//vendor/nv-redfish/core:nv_redfish_core",
         "@cargo_workspace_crates//:http",
-        "@cargo_workspace_crates//:reqwest-0.13.5",
+        "@cargo_workspace_crates//:reqwest-0.13.6",
         "@cargo_workspace_crates//:serde",
         "@cargo_workspace_crates//:serde_json",
         "@cargo_workspace_crates//:url",
